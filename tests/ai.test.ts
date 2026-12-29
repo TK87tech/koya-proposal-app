@@ -54,7 +54,7 @@ describe('missing information and mode', () => {
     expect(s.asked).toHaveLength(0); expect(e).toMatchObject({ status: 422, code: 'missing_information' }); expect(e.message).toMatch(/What does the client want built/);
   });
   it('fake is the default and is labelled', async () => { vi.stubEnv('AI_MODE', ''); expect((await writeDraft(intake())).simulated).toBe(true); });
-  it('live is refused, never replaced by fake', async () => { vi.stubEnv('AI_MODE', 'live'); expect(await error(writeDraft(intake()))).toMatchObject({ code: 'ai_not_ready' }); });
+  it('live without a key is refused, never replaced by fake', async () => { vi.stubEnv('AI_MODE', 'live'); vi.stubEnv('ANTHROPIC_API_KEY', ''); expect(await error(writeDraft(intake()))).toMatchObject({ code: 'ai_not_ready' }); });
   it('an unknown mode is refused', async () => { vi.stubEnv('AI_MODE', 'Live'); expect(await error(writeDraft(intake()))).toMatchObject({ code: 'ai_mode' }); });
 });
 

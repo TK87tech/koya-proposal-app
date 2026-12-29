@@ -5,7 +5,8 @@ import { readFailure, sendTools } from '@/lib/failures';
 import * as P from '@/lib/proposals';
 import type { Sections } from '@/lib/sections';
 
-export const maxDuration = 120;
+// Two calls to Claude may take almost two minutes each.
+export const maxDuration = 240;
 
 type Act = (u: User, id: string, base: number, b: Record<string, unknown>) => Promise<object | void>;
 const object = (v: unknown) => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : undefined);

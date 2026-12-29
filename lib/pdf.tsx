@@ -38,9 +38,9 @@ const Prose = ({ text }: { text: string }) => blocks(text).map((b, n) => b.type 
 const Section = ({ title, children, whole = false }: { title: string; children: ReactNode; whole?: boolean }) => <View wrap={!whole}><Text style={s.h2} minPresenceAhead={70}>{title}</Text>{children}</View>;
 const TermBlock = ({ t }: { t: Term }) => <><View style={s.term} wrap={false}><Text style={s.meta}>{t.label}</Text><Text style={s.termValue}>{t.value}</Text></View><Prose text={t.note} /></>;
 
-/** Makes the client's document. `draft` marks a preview that is not approved. */
-export async function makePdf(p: ClientProposal, draft = false): Promise<Buffer> {
-  const marks = [draft && 'Draft for internal review, not approved', p.simulated && 'Test copy, the text was written in simulated mode'].filter(Boolean).join('. ');
+/** Makes the client's document. `draft` marks a preview that is not approved, `label` is any other mark for the top. */
+export async function makePdf(p: ClientProposal, draft = false, label = ''): Promise<Buffer> {
+  const marks = [label, draft && 'Draft for internal review, not approved', p.simulated && 'Test copy, the text was written in simulated mode'].filter(Boolean).join('. ');
   return renderToBuffer(
     <Document title={`Proposal for ${p.company_name}`} author="Koya Talent" language="en">
       <Page size="A4" style={s.page}>

@@ -1,17 +1,38 @@
 import { z } from 'zod';
+import { claudeWriter } from './claude';
 import { AppError } from './errors';
 import { findGaps, type Intake } from './intake';
 import { AI_SECTIONS, isAiSection, SECTION_TITLES, STANDARD_NEXT_STEPS, type AiSectionKey, type Sections } from './sections';
 
 /**
- * Writes the proposal text. Fake mode is built, live mode is not built yet.
- * Everything outside fakeModel() is shared: what may be sent, the format check, the one retry and the quote check.
+ * Writes the proposal text. Fake mode is at the end of this file, the live writer is in lib/claude.ts.
+ * Everything else is shared: what may be sent, the format check, the one retry and the quote check.
  */
 
 /** The only fields the writer may see. A new form field stays private until it is added here. */
 const SENT = ['client_name', 'company_name', 'date_of_call', 'salesperson_name', 'client_needs_summary', 'project_scope', 'exclusions', 'goals_and_objectives', 'recommended_services', 'supporting_name', 'supporting_material'] as const;
 export type AiInput = Pick<Intake, (typeof SENT)[number]>;
-export const aiInput = (i: Intake) => Object.fromEntries(SENT.map((k) => [k, i[k]])) as AiInput;
+const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** The email address, the private budget and the price have their own fields, but someone may repeat them in a long answer or the material. */
+function withoutPrivate(i: Intake): (s: string) => string {
+  const hide: RegExp[] = [];
+  if (i.client_email) hide.push(new RegExp(escaped(i.client_email), 'gi'));
+  const budget = [...i.private_budget.matchAll(/(\d[\d,]*(?:\.\d+)?)\s?(k\b)?/gi)].map((m) => Number(m[1].replace(/,/g, '')) * (m[2] ? 1000 : 1));
+  for (const n of new Set([i.fee_min, i.fee_max, ...budget])) {
+    if (!n) continue;
+    const forms = [...new Set([String(n), n.toLocaleString('en-US')])].map((x) => `${escaped(x)}(?:\\.00?)?`);
+    if (n >= 1000) forms.push(`${escaped(String(n / 1000))}\\s?k`);
+    const amount = `(?<![\\d.,])(?:${forms.join('|')})(?![\\d]|[.,]\\d)`;
+    const sign = '(?:[A-Z]{0,2}[$£€₦฿₹₵¥]|\\b(?:USD|GBP|EUR|NGN|THB|AUD|CAD|ZAR|KES|GHS))', name = '(?:USD|GBP|EUR|NGN|THB|AUD|CAD|ZAR|KES|GHS|dollars?|pounds?|euros?|naira|baht|rand|shillings?|cedis?)\\b';
+    // Only with a currency beside it, so "6,000 orders" stays a fact.
+    hide.push(new RegExp(`${sign}\\s?${amount}|${amount}\\s?(?:${name}|[$£€₦฿₹₵¥])`, 'gi'));
+  }
+  return (s) => hide.reduce((t, r) => t.replace(r, '[left out]'), s);
+}
+export function aiInput(i: Intake): AiInput {
+  const clean = withoutPrivate(i);
+  return Object.fromEntries(SENT.map((k) => [k, clean(i[k])])) as AiInput;
+}
 
 export interface AiRequest {
   input: AiInput;
@@ -22,8 +43,13 @@ export interface AiRequest {
   /** Why the first answer was refused. Set on the retry only. */
   problem?: string;
 }
-/** Takes a request and returns raw text, which should be JSON. */
-export type Model = (r: AiRequest) => Promise<string>;
+/** What one call cost. The tokens are unknown when no answer came back. */
+export interface Call { model: string; input_tokens: number | null; output_tokens: number | null; result: string; ms: number }
+export type LogCall = (c: Call) => void;
+/** Takes a request and returns raw text, which should be JSON. Reports each call, also one with a useless answer, because that is paid too. */
+export type Model = (r: AiRequest, log?: LogCall) => Promise<string>;
+/** An answer came back but cannot be used. The message tells the writer why, on the retry. */
+export class BadAnswer extends Error {}
 
 const text = z.string().trim().min(1).max(6000);
 const extras = {
@@ -31,8 +57,8 @@ const extras = {
   questions: z.array(z.string().trim().min(1).max(300)).max(6),
 };
 // Strict: an extra section, such as "pricing", is refused.
-const DraftSchema = z.strictObject({ introduction: text, scope: text, approach: text, deliverables: text, ...extras });
-const SectionSchema = z.strictObject({ text, ...extras });
+export const DraftSchema = z.strictObject({ introduction: text, scope: text, approach: text, deliverables: text, ...extras });
+export const SectionSchema = z.strictObject({ text, ...extras });
 
 export interface Quote { section: AiSectionKey; quote: string; verified: boolean }
 interface Result { material_used: Quote[]; questions: string[]; simulated: boolean; attempts: number }
@@ -53,18 +79,18 @@ export const reviewQuestions = (d: Pick<Result, 'questions' | 'material_used'>):
 function currentModel(): { model: Model; simulated: boolean } {
   const mode = process.env.AI_MODE || 'fake';
   if (mode === 'fake') return { model: fakeModel, simulated: true };
-  if (mode === 'live') throw new AppError(503, 'Live writing with Claude is not built yet. Set AI_MODE to fake.', 'ai_not_ready');
+  if (mode === 'live') return { model: claudeWriter(), simulated: false };
   throw new AppError(500, 'AI_MODE must be "fake" or "live".', 'ai_mode');
 }
 
 /** One call, and one retry that says what was wrong. Never a third call, to protect the budget. */
-async function ask<T>(model: Model, request: AiRequest, schema: z.ZodType<T>): Promise<{ value: T; attempts: number }> {
+async function ask<T>(model: Model, request: AiRequest, schema: z.ZodType<T>, log?: LogCall): Promise<{ value: T; attempts: number }> {
   let problem = '';
   for (let attempts = 1; attempts <= 2; attempts++) {
     let raw: string;
-    try { raw = await model(problem ? { ...request, problem } : request); } catch (e) {
+    try { raw = await model(problem ? { ...request, problem } : request, log); } catch (e) {
       if (e instanceof AppError) throw e;
-      problem = 'The writing service did not answer.';
+      problem = e instanceof BadAnswer ? e.message : 'The writing service did not answer.';
       continue;
     }
     let json: unknown;
@@ -82,21 +108,22 @@ export function stopIfMissing(i: Intake) {
 }
 
 /** `use` is for tests only. */
-export async function writeDraft(i: Intake, use?: Model): Promise<Draft> {
+export async function writeDraft(i: Intake, use?: Model, log?: LogCall): Promise<Draft> {
   stopIfMissing(i);
   const { model, simulated } = use ? { model: use, simulated: true } : currentModel();
-  const { value, attempts } = await ask(model, { input: aiInput(i) }, DraftSchema);
+  const { value, attempts } = await ask(model, { input: aiInput(i) }, DraftSchema, log);
   const { material_used, questions, ...written } = value;
   return { sections: { ...written, next_steps: STANDARD_NEXT_STEPS }, material_used: checkQuotes(material_used, i), questions, simulated, attempts };
 }
 
 /** Rewrites one section and returns only that section, so the others cannot change. */
-export async function rewriteSection(i: Intake, sections: Sections, section: string, instruction = '', use?: Model): Promise<SectionDraft> {
+export async function rewriteSection(i: Intake, sections: Sections, section: string, instruction = '', use?: Model, log?: LogCall): Promise<SectionDraft> {
   if (!isAiSection(section)) throw new AppError(400, 'This section cannot be rewritten by the AI.', 'bad_section');
   stopIfMissing(i);
   const { model, simulated } = use ? { model: use, simulated: true } : currentModel();
-  const current = Object.fromEntries(AI_SECTIONS.map((k) => [k, sections[k]])) as Record<AiSectionKey, string>;
-  const { value, attempts } = await ask(model, { input: aiInput(i), section, current, instruction: instruction.trim().slice(0, 1000) }, SectionSchema);
+  const clean = withoutPrivate(i);
+  const current = Object.fromEntries(AI_SECTIONS.map((k) => [k, clean(sections[k])])) as Record<AiSectionKey, string>;
+  const { value, attempts } = await ask(model, { input: aiInput(i), section, current, instruction: clean(instruction.trim().slice(0, 1000)) }, SectionSchema, log);
   // Quotes are only kept for the section that was rewritten.
   const used = value.material_used.filter((m) => m.section === section);
   return { section, text: value.text, material_used: checkQuotes(used, i), questions: value.questions, simulated, attempts };

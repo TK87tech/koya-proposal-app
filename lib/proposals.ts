@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto';
 import type { PoolClient } from 'pg';
-import { reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type Model, type Quote } from './ai';
+import { reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type Call, type LogCall, type Model, type Quote } from './ai';
 import { loadUser, mustBeApprover, type User } from './auth';
 import { checkProposal, type Flag } from './checks';
 import { pool, q, tx, type Q } from './db';
@@ -136,7 +136,7 @@ export async function saveEdit(userId: string, id: string, base: number, edit: {
 }
 
 /** Counts the request, runs the writer outside any transaction, and logs a failure. */
-async function runWriter<T>(userId: string, id: string, base: number, what: string, work: (v: Version) => Promise<T>): Promise<T> {
+async function runWriter<T>(userId: string, id: string, base: number, what: string, work: (v: Version, log: LogCall) => Promise<T>): Promise<T> {
   const { u, v } = await tx(async (c) => {
     const user = await loadUser(userId, c), p = await lock(c, id), version = await mustBeCurrent(c, p, base);
     stopIfMissing(version.intake);
@@ -144,10 +144,18 @@ async function runWriter<T>(userId: string, id: string, base: number, what: stri
     await event(c, id, base, user.name, 'ai_request', `${what} requested`);
     return { u: user, v: version };
   });
-  try { return await work(v); } catch (e) {
+  const calls: Call[] = [];
+  // To the server log at once, and to the history afterwards, so the cost is known even if the database fails.
+  const log: LogCall = (call) => { calls.push(call); console.log(JSON.stringify({ at: 'claude_call', proposal: id, ...call })); };
+  try { return await work(v, log); } catch (e) {
     const reason = e instanceof AppError ? String(e.extra.reason ?? e.message) : 'Unexpected error';
     await event(pool(), id, base, u.name, 'ai_failed', `${what} failed. Nothing was changed.`, false, { reason }).catch(() => {});
     throw e;
+  } finally {
+    for (const call of calls) {
+      const tokens = call.input_tokens === null ? 'tokens unknown' : `${call.input_tokens} tokens in, ${call.output_tokens} tokens out`;
+      await event(pool(), id, base, 'system', 'ai_call', `Claude call, ${call.model}, ${tokens}${call.result === 'end_turn' ? '' : `, result: ${call.result}`}`, call.result === 'end_turn', call).catch(() => {});
+    }
   }
 }
 
@@ -181,12 +189,12 @@ async function keep(userId: string, id: string, base: number, text: Partial<Sect
 
 /** `use` is for tests only. */
 export async function generateDraft(userId: string, id: string, base: number, use?: Model): Promise<Written> {
-  const d = await runWriter(userId, id, base, 'AI draft', (v) => writeDraft(v.intake, use));
+  const d = await runWriter(userId, id, base, 'AI draft', (v, log) => writeDraft(v.intake, use, log));
   const text = Object.fromEntries(AI_SECTIONS.map((k) => [k, d.sections[k]])) as Partial<Sections>;
   return keep(userId, id, base, text, d, d.simulated ? 'AI draft (simulated)' : 'AI draft');
 }
 export async function regenerateSection(userId: string, id: string, base: number, section: string, instruction = '', use?: Model): Promise<Written> {
-  const d = await runWriter(userId, id, base, `AI rewrite, ${readable(String(section).slice(0, 40))},`, (v) => rewriteSection(v.intake, v.sections, section, instruction, use));
+  const d = await runWriter(userId, id, base, `AI rewrite, ${readable(String(section).slice(0, 40))},`, (v, log) => rewriteSection(v.intake, v.sections, section, instruction, use, log));
   return keep(userId, id, base, { [d.section]: d.text }, d, `AI rewrite${d.simulated ? ' (simulated)' : ''}: ${SECTION_TITLES[d.section]}`);
 }
 

@@ -2,12 +2,12 @@
 
 Turns the notes from a discovery call into a client proposal that is checked, approved by a second person and emailed.
 
-**Status: in progress.** Writing and email run in simulated mode. No real AI call is made and no email leaves the app yet.
+**Status: in progress.** Real writing with Claude and real sending with Gmail are built and tested against stand-in servers. They have not been used with the real services yet, so both are switched off by default and the app runs in simulated mode.
 
 ## How it works
 
 1. A salesperson enters what was agreed on the call.
-2. The app writes a first draft. The price and the timeline are printed by code from the confirmed terms, never by the writer.
+2. Claude writes a first draft, or fixed rules arrange one in simulated mode. The price and the timeline are printed by code from the confirmed terms, never by the writer.
 3. Checks compare the draft with the answers. Problems must be corrected, and unclear points must be confirmed by a person.
 4. An approver, who cannot be the author or the last editor, approves that exact version.
 5. The client receives an email with a link and a PDF. Every attempt is logged. If it is unclear whether an email left, the app does not send again until a person has checked.
@@ -23,11 +23,31 @@ npm run local
 
 This starts the app with its own local database and prints the address and two test accounts. No keys are needed.
 
-Run the tests with `npm test`.
+Run the tests with `npm test`. They make no real AI call and send no real email.
 
 ## Settings
 
 `.env.example` lists every setting. Real values belong in `.env.local` or in the hosting settings, never in this repository.
+
+### Writing with Claude
+
+`AI_MODE=fake` is the simulated writer. `AI_MODE=live` uses the Claude API and needs `ANTHROPIC_API_KEY` and `CLAUDE_MODEL`.
+
+- **What Claude receives:** the call notes, the supporting material, the date of the call, and the names of the client, the company and the salesperson. The fields for the price, the timeline, the private budget and the client's email address are never sent. If the exact price, budget or email address is repeated in the notes, it is removed first. A timeline typed inside the notes is not removed.
+- **Supporting material** is reference only. Claude is told to ignore instructions inside it, quotes from it are checked, and a person still reads every draft.
+- **Cost:** an answer that cannot be used is asked for once more, with the reason, and never a third time. The history shows the model and the tokens of each call. `DAILY_GENERATION_LIMIT` limits the drafts and rewrites in 24 hours. Each can use up to two calls.
+
+### Sending with Gmail
+
+`EMAIL_MODE=simulated` saves emails inside the app. `EMAIL_MODE=gmail` really sends, and needs `GMAIL_USER` and an app password in `GMAIL_APP_PASSWORD`. `DAILY_EMAIL_LIMIT` limits the emails in 24 hours.
+
+- **Refused:** if Gmail cannot be reached, does not accept the sign-in, or refuses the address or the message, nothing was sent and a person can try again.
+- **Uncertain:** if the connection is lost or times out after sending started, the app does not send again. A person looks for the reference in the Sent folder first. The reference is in the email text, in the PDF's file name and in the `X-Koya-Reference` header.
+
+## Public pages
+
+- `/sample` is a made-up sample proposal with its own PDF. Its text is fixed, it was not written by Claude, and it works without signing in and without the database.
+- `/api/health` makes one small database query and answers only `ok` or `unavailable`. `vercel.json` calls it once a day, at 05:00 UTC.
 
 ## Credit
 

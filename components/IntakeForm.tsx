@@ -112,7 +112,7 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
         <p className="notice warn wide">This text is sent to the writer as it is. Remove the client&apos;s private budget and anything confidential first.</p>
         <div className="field"><label htmlFor="file">Read a file</label><p className="hint">.txt, .md, .docx or .pdf, up to 4 MB. It replaces the text below.</p><input id="file" type="file" accept=".txt,.md,.docx,.pdf" disabled={busy !== ''} onChange={(e) => { void upload(e.target.files?.[0]); e.target.value = ''; }} />{(busy === 'file' || file) && <p className="hint" role="status">{busy === 'file' ? 'Reading the file' : file}</p>}</div>
         {line('supporting_name', 'For example "Email from Ada, 12 December".')}
-        {area('supporting_material', undefined, 6, 30000)}
+        {area('supporting_material', 'The writer reads this as reference only. Leave out budgets and anything private.', 6, 30000)}
       </>)}
       <div className="actions">
         {edit ? <><button className="main" disabled={busy !== '' || !changed.length}>{busy ? 'Saving' : 'Save as a new version'}</button><Link className="button" href={`/proposals/${edit.id}`}>Back without saving</Link></>
