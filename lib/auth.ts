@@ -58,6 +58,8 @@ export async function signIn(email: string, password: string, address: string): 
       on conflict (email) do update set name = excluded.name returning id, email, name, role`, [account.email, account.name, account.role], c);
     await q('delete from sessions where expires_at < now()', [], c);
     await q('delete from login_failures where key = $1 or at < now() - interval \'1 day\'', [one], c);
+    // This try was correct, so it does not count for the address either. Wrong tries by others stay counted.
+    await q('delete from login_failures where ctid = (select ctid from login_failures where key = $1 order by at desc limit 1)', [any], c);
     await q('insert into sessions (token_hash, user_id, expires_at) values ($1, $2, now() + make_interval(hours => $3))', [fingerprint('session', token), u.id, HOURS], c);
     return u;
   });

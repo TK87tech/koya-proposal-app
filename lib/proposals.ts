@@ -4,10 +4,11 @@ import { reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type Model,
 import { loadUser, mustBeApprover, type User } from './auth';
 import { checkProposal, type Flag } from './checks';
 import { pool, q, tx, type Q } from './db';
-import { currentSender, SendRefused, type Sender } from './email';
-import { AppError } from './errors';
+import { currentSender, proposalEmail, SendRefused, type Sender } from './email';
+import { AppError, isDbDown } from './errors';
+import { fieldName } from './fields';
 import { findGaps, IntakeSchema, type Gap, type Intake } from './intake';
-import { AI_SECTIONS, EMPTY_SECTIONS, isSection, SECTIONS, STANDARD_NEXT_STEPS, type SectionKey, type Sections } from './sections';
+import { AI_SECTIONS, EMPTY_SECTIONS, isSection, SECTION_TITLES, SECTIONS, STANDARD_NEXT_STEPS, type SectionKey, type Sections } from './sections';
 import { feeTerm, timelineTerm } from './terms';
 
 /**
@@ -45,6 +46,8 @@ async function getVersion(id: string, version: number, c?: Q): Promise<Version> 
   if (!v) throw notFound();
   return v;
 }
+/** Names a person knows, for the history. */
+const readable = (k: string) => (isSection(k) ? SECTION_TITLES[k] : fieldName(k));
 const differences = (a: Version, b: Version) => [
   ...(Object.keys(b.intake) as (keyof Intake)[]).filter((k) => a.intake[k] !== b.intake[k]),
   ...SECTIONS.filter((k) => a.sections[k] !== b.sections[k]),
@@ -128,7 +131,7 @@ export async function saveEdit(userId: string, id: string, base: number, edit: {
     // Saving without a change adds nothing and does not cancel an approval.
     if (contentHash(intake, sections) === now.content_hash) return { version: base, changed: false };
     const what = differences(now, { ...now, intake, sections });
-    return { version: await addVersion(c, p, u, intake, sections, now.ai, `Edited: ${what.join(', ')}`), changed: true };
+    return { version: await addVersion(c, p, u, intake, sections, now.ai, `Edited: ${what.map(readable).join(', ')}`), changed: true };
   });
 }
 
@@ -138,7 +141,7 @@ async function runWriter<T>(userId: string, id: string, base: number, what: stri
     const user = await loadUser(userId, c), p = await lock(c, id), version = await mustBeCurrent(c, p, base);
     stopIfMissing(version.intake);
     await countToday(c, 'ai_request', 'DAILY_GENERATION_LIMIT', 40, 'AI drafts');
-    await event(c, id, base, user.name, 'ai_request', what);
+    await event(c, id, base, user.name, 'ai_request', `${what} requested`);
     return { u: user, v: version };
   });
   try { return await work(v); } catch (e) {
@@ -154,10 +157,12 @@ async function keep(userId: string, id: string, base: number, text: Partial<Sect
     const u = await loadUser(userId, c), p = await lock(c, id);
     if (p.current_version === base) {
       const now = await getVersion(id, base, c);
+      const whole = AI_SECTIONS.every((k) => k in text);
       const notes: AiNotes = {
-        simulated: ai.simulated,
+        // Text that was simulated before stays marked, unless a full draft replaced all of it.
+        simulated: ai.simulated || (!whole && now.ai.simulated),
         // A new full draft replaces the old questions, because the text they were about is gone. A rewrite of one section adds to them.
-        questions: AI_SECTIONS.every((k) => k in text) ? ai.questions : [...new Set([...now.ai.questions, ...ai.questions])],
+        questions: whole ? ai.questions : [...new Set([...now.ai.questions, ...ai.questions])],
         material_used: [...now.ai.material_used.filter((m) => !(m.section in text)), ...ai.material_used],
       };
       return { saved: 'version', version: await addVersion(c, p, u, now.intake, { ...now.sections, ...text }, notes, change) };
@@ -181,8 +186,8 @@ export async function generateDraft(userId: string, id: string, base: number, us
   return keep(userId, id, base, text, d, d.simulated ? 'AI draft (simulated)' : 'AI draft');
 }
 export async function regenerateSection(userId: string, id: string, base: number, section: string, instruction = '', use?: Model): Promise<Written> {
-  const d = await runWriter(userId, id, base, `AI rewrite: ${String(section).slice(0, 40)}`, (v) => rewriteSection(v.intake, v.sections, section, instruction, use));
-  return keep(userId, id, base, { [d.section]: d.text }, d, `AI rewrite${d.simulated ? ' (simulated)' : ''}: ${d.section}`);
+  const d = await runWriter(userId, id, base, `AI rewrite, ${readable(String(section).slice(0, 40))},`, (v) => rewriteSection(v.intake, v.sections, section, instruction, use));
+  return keep(userId, id, base, { [d.section]: d.text }, d, `AI rewrite${d.simulated ? ' (simulated)' : ''}: ${SECTION_TITLES[d.section]}`);
 }
 
 export async function decideSuggestion(userId: string, id: string, base: number, suggestionId: string, use: boolean): Promise<{ version: number }> {
@@ -190,9 +195,9 @@ export async function decideSuggestion(userId: string, id: string, base: number,
     const u = await loadUser(userId, c), p = await lock(c, id), now = await mustBeCurrent(c, p, base);
     const [s] = isId(suggestionId) ? await q<{ section: SectionKey; body: string; ai: AiNotes }>("update suggestions set status = $3 where id = $1 and proposal_id = $2 and status = 'open' returning section, body, ai", [suggestionId, id, use ? 'used' : 'dismissed'], c) : [];
     if (!s) throw new AppError(409, 'This suggestion was already used or dismissed.', 'suggestion_closed');
-    if (!use) { await event(c, id, base, u.name, 'suggestion', `Suggestion dismissed: ${s.section}`); return { version: base }; }
-    const ai: AiNotes = { simulated: s.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used] };
-    return { version: await addVersion(c, p, u, now.intake, { ...now.sections, [s.section]: s.body }, ai, `Used a suggestion: ${s.section}`) };
+    if (!use) { await event(c, id, base, u.name, 'suggestion', `Suggestion dismissed: ${SECTION_TITLES[s.section]}`); return { version: base }; }
+    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used] };
+    return { version: await addVersion(c, p, u, now.intake, { ...now.sections, [s.section]: s.body }, ai, `Used a suggestion: ${SECTION_TITLES[s.section]}`) };
   });
 }
 
@@ -205,7 +210,7 @@ export async function confirmFlag(userId: string, id: string, base: number, flag
     if (!f) throw new AppError(409, 'This warning is no longer there. Reload the page.', 'flag_gone');
     if (f.severity === 'block') throw new AppError(422, 'This must be corrected. It cannot be confirmed.', 'must_correct');
     const added = await q('insert into confirmations (proposal_id, flag_id, confirmed_by) values ($1, $2, $3) on conflict do nothing returning flag_id', [id, flagId, u.id], c);
-    if (added.length) await event(c, id, base, u.name, 'confirmed', f.message, true, { flag_id: f.id, excerpt: f.excerpt });
+    if (added.length) await event(c, id, base, u.name, 'confirmed', `Confirmed: ${f.message}`, true, { flag_id: f.id, excerpt: f.excerpt });
   });
 }
 
@@ -219,7 +224,7 @@ export async function submitProposal(userId: string, id: string, base: number): 
   });
 }
 
-async function decide(userId: string, id: string, base: number, decision: 'approved' | 'changes_requested', note: string) {
+async function decide(userId: string, id: string, base: number, decision: 'approved' | 'changes_requested', note: string, beforeCommit?: () => void) {
   await tx(async (c) => {
     const u = await loadUser(userId, c);
     mustBeApprover(u);
@@ -233,9 +238,19 @@ async function decide(userId: string, id: string, base: number, decision: 'appro
     await q('insert into approvals (proposal_id, version, content_hash, approver_id, decision, note) values ($1, $2, $3, $4, $5, $6)', [id, base, now.content_hash, u.id, decision, note], c);
     await q('update proposals set status = $2, updated_at = now() where id = $1', [id, decision], c);
     await event(c, id, base, u.name, decision, decision === 'approved' ? `Approved version ${base}` : `Changes requested: ${note}`);
+    beforeCommit?.();
   });
 }
-export const approveProposal = (userId: string, id: string, base: number) => decide(userId, id, base, 'approved', '');
+/** `beforeCommit` is only used to test a failure. The transaction is undone, so a half-saved approval cannot exist. */
+export async function approveProposal(userId: string, id: string, base: number, beforeCommit?: () => void): Promise<void> {
+  try { await decide(userId, id, base, 'approved', '', beforeCommit); } catch (e) {
+    if (e instanceof AppError) throw e;
+    const reason = (e as Error).message;
+    console.error(JSON.stringify({ at: 'approve', proposal: id, message: reason }));
+    await event(pool(), id, base, 'system', 'approval_failed', `The approval of version ${base} could not be saved${beforeCommit ? ' (simulated failure)' : ''}. Nothing was sent.`, false, { reason }).catch(() => {});
+    throw new AppError(isDbDown(e) ? 503 : 500, 'The approval could not be saved. Nothing was sent to the client.', 'approval_failed');
+  }
+}
 export async function requestChanges(userId: string, id: string, base: number, note: string) {
   const text = String(note ?? '').trim().slice(0, 2000);
   if (!text) throw new AppError(422, 'Say what should change.', 'bad_input');
@@ -251,13 +266,14 @@ async function mustBeApproved(c: Q, p: Row, v: Version): Promise<string> {
 
 // --- Sending ----------------------------------------------------------------------------------
 
-export interface ClientProposal { ref: string; prepared: Date; company_name: string; client_name: string; salesperson_name: string; sections: Sections; fee: ReturnType<typeof feeTerm>; timeline: ReturnType<typeof timelineTerm> }
+export interface ClientProposal { ref: string; version: number; simulated: boolean; prepared: Date; company_name: string; client_name: string; salesperson_name: string; sections: Sections; fee: ReturnType<typeof feeTerm>; timeline: ReturnType<typeof timelineTerm> }
 /** Everything the client may see, and nothing else. The private budget and the call notes are not here. */
 const forClient = (ref: string, v: Version): ClientProposal => ({
-  ref, prepared: v.created_at, company_name: v.intake.company_name, client_name: v.intake.client_name, salesperson_name: v.intake.salesperson_name,
+  ref, version: v.version, simulated: !!v.ai.simulated, prepared: v.created_at, company_name: v.intake.company_name, client_name: v.intake.client_name, salesperson_name: v.intake.salesperson_name,
   sections: v.sections, fee: feeTerm(v.intake), timeline: timelineTerm(v.intake),
 });
-export interface SendTools { makePdf: (p: ClientProposal) => Promise<Buffer>; send?: Sender; timeoutMs?: number }
+/** `beforeRecord` is only used to test what happens when the result cannot be saved. */
+export interface SendTools { makePdf: (p: ClientProposal) => Promise<Buffer>; send?: Sender; timeoutMs?: number; beforeRecord?: () => void }
 export interface SendResult { status: 'sent'; reference: string; already: boolean }
 
 /** After 2 minutes without a result, we do not know if the email left. */
@@ -328,8 +344,7 @@ export async function sendProposal(userId: string, id: string, base: number, too
   try {
     const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error('no answer in time')), tools.timeoutMs ?? 60000); });
     const r = await Promise.race([send({
-      reference: d.reference, to: d.recipient, subject: `Proposal for ${v.intake.company_name}`, pdf, pdfSha256: sha,
-      body: `Hi ${v.intake.client_name},\n\nThank you for speaking with us. You can view your proposal here: ${link}\n\nBest regards,\n${v.intake.salesperson_name}\nKoya Talent\n\nReference: ${d.reference}`,
+      reference: d.reference, to: d.recipient, pdf, pdfSha256: sha, ...proposalEmail(forClient(ref, v), link, d.reference),
     }), late]);
     sentId = r.id;
   } catch (e) {
@@ -339,7 +354,8 @@ export async function sendProposal(userId: string, id: string, base: number, too
     throw uncertain(d.reference);
   } finally { clearTimeout(timer); }
 
-  try { await record(d, attempt, actor, 'sent', '', sentId); } catch {
+  try { tools.beforeRecord?.(); await record(d, attempt, actor, 'sent', '', sentId); } catch (e) {
+    console.error(JSON.stringify({ at: 'record_sent', reference: d.reference, message: (e as Error).message }));
     throw new AppError(500, `The email went out, but this could not be saved. Do not send it again. Reference ${d.reference}.`, 'sent_not_logged', { reference: d.reference });
   }
   return { status: 'sent', reference: d.reference, already: false };
@@ -379,21 +395,45 @@ export async function readByLink(token: string): Promise<ClientProposal> {
   return forClient(d.ref, await getVersion(d.proposal_id, d.version));
 }
 
+/** The exact bytes that were attached to the email. */
+export async function pdfByLink(token: string): Promise<{ pdf: Buffer; reference: string }> {
+  const [d] = await q<{ pdf: Buffer | null; reference: string }>('select pdf, reference from deliveries where public_token = $1 and link_active', [String(token)]);
+  if (!d?.pdf) throw new AppError(404, 'This document is not available. Ask your contact at Koya Talent for a new link.', 'bad_link');
+  return { pdf: d.pdf, reference: d.reference };
+}
+export async function deliveredPdf(id: string, version: number): Promise<{ pdf: Buffer; reference: string }> {
+  const [d] = isId(id) && Number.isInteger(version) ? await q<{ pdf: Buffer | null; reference: string }>('select pdf, reference from deliveries where proposal_id = $1 and version = $2', [id, version]) : [];
+  if (!d?.pdf) throw new AppError(404, 'No document was saved for this version.', 'not_found');
+  return { pdf: d.pdf, reference: d.reference };
+}
+/** The current version as the client would see it. */
+export async function previewProposal(id: string): Promise<{ proposal: ClientProposal; approved: boolean }> {
+  const [p] = isId(id) ? await q<Row>('select id, ref, created_by, status, current_version from proposals where id = $1', [id]) : [];
+  if (!p) throw notFound();
+  return { proposal: forClient(p.ref, await getVersion(id, p.current_version)), approved: p.status === 'approved' };
+}
+
 export async function getProposal(id: string) {
+  // An email without a result after 2 minutes becomes "uncertain" as soon as someone looks.
+  if (isId(id)) await tx((c) => markStale(c, id));
   const [p] = isId(id) ? await q<Row>('select id, ref, created_by, status, current_version from proposals where id = $1', [id]) : [];
   if (!p) throw notFound();
   const v = await getVersion(id, p.current_version);
-  const [r, deliveries, suggestions, events] = await Promise.all([
+  const [r, deliveries, suggestions, events, approvals, people] = await Promise.all([
     review(id, v),
-    q<Delivery>(`select ${DELIVERY} from deliveries where proposal_id = $1 order by version desc`, [id]),
+    q<Delivery & { simulated: boolean }>(`select ${DELIVERY}, exists (select 1 from simulated_outbox o where o.reference = deliveries.reference) as simulated from deliveries where proposal_id = $1 order by version desc`, [id]),
     q<{ id: string; section: SectionKey; body: string; base_version: number }>("select id, section, body, base_version from suggestions where proposal_id = $1 and status = 'open' order by created_at", [id]),
     q<{ type: string; ok: boolean; message: string; actor: string; version: number; created_at: Date }>('select type, ok, message, actor, version, created_at from events where proposal_id = $1 order by id desc limit 200', [id]),
+    q<{ version: number; decision: 'approved' | 'changes_requested'; note: string; name: string; created_at: Date }>('select a.version, a.decision, a.note, u.name, a.created_at from approvals a join users u on u.id = a.approver_id where a.proposal_id = $1 order by a.created_at desc limit 20', [id]),
+    q<{ id: string; name: string }>('select id, name from users where id = any($1)', [[p.created_by, v.created_by]]),
   ]);
-  return { ...p, current: v, review: r, deliveries, suggestions, events };
+  const name = (x: string) => people.find((u) => u.id === x)?.name ?? '';
+  return { ...p, author: name(p.created_by), last_editor: name(v.created_by), current: v, review: r, deliveries, suggestions, events, approvals };
 }
 
 /** The central log. */
-export const listProposals = () => q<{ id: string; ref: string; status: Status; current_version: number; company_name: string; client_name: string; author: string; delivery: Delivery['status'] | null; updated_at: Date }>(
-  `select p.id, p.ref, p.status, p.current_version, v.intake->>'company_name' as company_name, v.intake->>'client_name' as client_name, u.name as author, d.status as delivery, p.updated_at
+export const listProposals = () => q<{ id: string; ref: string; status: Status; current_version: number; company_name: string; client_name: string; author: string; delivery: Delivery['status'] | null; simulated: boolean; updated_at: Date }>(
+  `select p.id, p.ref, p.status, p.current_version, v.intake->>'company_name' as company_name, v.intake->>'client_name' as client_name, u.name as author,
+     case when d.status = 'sending' and d.updated_at < now() - interval '2 minutes' then 'uncertain' else d.status end as delivery, exists (select 1 from simulated_outbox o where o.reference = d.reference) as simulated, p.updated_at
    from proposals p join versions v on v.proposal_id = p.id and v.version = p.current_version join users u on u.id = p.created_by
    left join deliveries d on d.proposal_id = p.id and d.version = p.current_version order by p.updated_at desc limit 200`);

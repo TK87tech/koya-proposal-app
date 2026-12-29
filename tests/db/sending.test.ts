@@ -97,7 +97,7 @@ describe('client link', () => {
     const id = await approved({ supporting_name: 'PRIVATE-FILE', supporting_material: 'PRIVATE-REMARK zebra.' }), before = (await P.getProposal(id)).current.sections.scope; await P.sendProposal(ids.sales, id, 2, { makePdf: pdf });
     await P.saveEdit(ids.sales, id, 2, { sections: { scope: 'A newer draft.' } }); const c = await P.readByLink((await delivery(id)).public_token);
     expect(c.sections.scope).toBe(before); expect(JSON.stringify(c)).not.toMatch(/10,000|10000|private|test@example/i);
-    expect(Object.keys(c).sort()).toEqual(['client_name', 'company_name', 'fee', 'prepared', 'ref', 'salesperson_name', 'sections', 'timeline']);
+    expect(Object.keys(c).sort()).toEqual(['client_name', 'company_name', 'fee', 'prepared', 'ref', 'salesperson_name', 'sections', 'simulated', 'timeline', 'version']);
   });
   it('made-up links do not work', async () => { for (const t of ['', 'x', "' or true --"]) expect((await refused(P.readByLink(t))).status).toBe(404); });
   it('a link copied by hand stays on when a later try fails', async () => {

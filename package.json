@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "local": "node scripts/local.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
@@ -11,8 +12,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.25.0",
-    "@fontsource-variable/public-sans": "6.0.1",
-    "@fontsource-variable/source-serif-4": "6.0.2",
+    "@fontsource-variable/hanken-grotesk": "6.0.1",
     "@react-pdf/renderer": "4.9.2",
     "imapflow": "2.15.3",
     "mammoth": "1.13.1",

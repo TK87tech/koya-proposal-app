@@ -9,7 +9,7 @@ import { AI_SECTIONS, isAiSection, SECTION_TITLES, STANDARD_NEXT_STEPS, type AiS
  */
 
 /** The only fields the writer may see. A new form field stays private until it is added here. */
-const SENT = ['client_name', 'company_name', 'date_of_call', 'salesperson_name', 'client_needs_summary', 'project_scope', 'goals_and_objectives', 'recommended_services', 'supporting_name', 'supporting_material'] as const;
+const SENT = ['client_name', 'company_name', 'date_of_call', 'salesperson_name', 'client_needs_summary', 'project_scope', 'exclusions', 'goals_and_objectives', 'recommended_services', 'supporting_name', 'supporting_material'] as const;
 export type AiInput = Pick<Intake, (typeof SENT)[number]>;
 export const aiInput = (i: Intake) => Object.fromEntries(SENT.map((k) => [k, i[k]])) as AiInput;
 
@@ -128,13 +128,13 @@ export const fakeModel: Model = async ({ input: i, section, instruction }) => {
   const goals = i.goals_and_objectives ? `\n\nWhat you want from this work: ${end(i.goals_and_objectives)}` : '';
   const all: Record<AiSectionKey, string> = {
     introduction: `Thank you for speaking with us${day}. This is what we understood about ${i.company_name}: ${end(i.client_needs_summary)}${goals}`,
-    scope: end(i.project_scope),
+    scope: `${end(i.project_scope)}${i.exclusions.trim() ? `\n\nNot included:\n${lines(i.exclusions).map((l) => `- ${end(l)}`).join('\n')}` : ''}`,
     approach: `We will start by confirming with you how the work is done today. We will then prepare the services listed in this proposal and review them with you.${quote ? `\n\nWe will also take this into account from the material you shared: ${end(quote)}` : ''}`,
     deliverables: lines(i.recommended_services).map((l) => `- ${end(l)}`).join('\n'),
   };
   const material_used = quote ? [{ section: 'approach', quote }] : [];
   if (!section) {
-    const questions = /\b(?:not|exclud\w*|except|without|only)\b/i.test(i.project_scope) ? [] : ['What is not included in this project? The scope does not say.'];
+    const questions = i.exclusions.trim() || /\b(?:not|exclud\w*|except|without|only)\b/i.test(i.project_scope) ? [] : ['What is not included in this project? The scope does not say.'];
     return JSON.stringify({ ...all, material_used, questions });
   }
   const lead: Record<AiSectionKey, string> = { introduction: 'It was good to speak with you.', scope: 'This is the work we will do.', approach: 'We will work closely with you.', deliverables: 'You will receive:' };

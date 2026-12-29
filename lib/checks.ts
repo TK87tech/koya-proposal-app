@@ -193,10 +193,10 @@ const plainAll = <T extends object>(o: T) => Object.fromEntries(Object.entries(o
 export function checkProposal(rawIntake: Intake, rawSections: Sections, questions: string[] = []): Flag[] {
   const i = plainAll(rawIntake), s = plainAll(rawSections);
   const out: Flag[] = [];
-  const typed = [i.client_needs_summary, i.project_scope, i.goals_and_objectives, i.recommended_services, i.timeline_notes, i.pricing_notes, i.supporting_material].join('\n');
+  const typed = [i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.timeline_notes, i.pricing_notes, i.supporting_material].join('\n');
   const typedLow = norm(typed).toLowerCase();
   // A note is never used as proof of itself.
-  const typedWithoutNotes = norm([i.client_needs_summary, i.project_scope, i.goals_and_objectives, i.recommended_services, i.supporting_material].join('\n')).toLowerCase();
+  const typedWithoutNotes = norm([i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.supporting_material].join('\n')).toLowerCase();
   const numbersIn = (t: string) => (t.match(PLAIN) ?? []).map(toNumber);
   const typedNumbers = numbersIn([typed, i.company_name, i.client_name, i.date_of_call].join('\n'));
   const typedNames = [typed, i.company_name, i.client_name, i.salesperson_name, i.supporting_name].join('\n').toLowerCase();
@@ -353,7 +353,7 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
     const time = uniq(lines.filter((l) => [...durations(l), ...looseDurations(l)].some((d) => !/^(?:minute|hour)$/.test(d.unit) && !(agreed && same(d, agreed)))).map(quote));
     if (time.length) out.push(flag('timeline', 'material_time', 'confirm', `The supporting material says ${time.slice(0, 4).join(' and ')}. The proposal will say ${timelineTerm(i).value}. Is that right?`, '', time.join()));
   }
-  for (const qn of questions) out.push(flag('general', 'question', 'confirm', `Claude asks: ${qn}`, '', qn));
+  for (const qn of questions) out.push(flag('general', 'question', 'confirm', `Question from the writer: ${qn}`, '', qn));
   const seen = new Set<string>();
   return out.filter((f) => !seen.has(f.id) && seen.add(f.id));
 }

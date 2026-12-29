@@ -10,3 +10,5 @@ next-env.d.ts
 # Private working notes, not for the public repository
 CLAUDE.md
 CLAUDE.local.md
+# The local test database and its passwords, made by npm run local
+.local-db/

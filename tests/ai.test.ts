@@ -19,7 +19,7 @@ afterEach(() => vi.unstubAllEnvs());
 
 describe('what is sent', () => {
   const secret = { private_budget: 'BUDGET-99', pricing_notes: 'PRICE-NOTE', timeline_notes: 'TIME-NOTE', client_email: 'secret@example.com', fee_min: 7777, fee_max: 8888, currency: 'GBP', fee_basis: 'hourly', timeline_min: 91, timeline_max: 92, timeline_unit: 'months' };
-  it('only the listed fields', () => expect(Object.keys(aiInput(intake(secret))).sort()).toEqual(['client_name', 'client_needs_summary', 'company_name', 'date_of_call', 'goals_and_objectives', 'project_scope', 'recommended_services', 'salesperson_name', 'supporting_material', 'supporting_name']));
+  it('only the listed fields', () => expect(Object.keys(aiInput(intake(secret))).sort()).toEqual(['client_name', 'client_needs_summary', 'company_name', 'date_of_call', 'exclusions', 'goals_and_objectives', 'project_scope', 'recommended_services', 'salesperson_name', 'supporting_material', 'supporting_name']));
   it('no budget, price, timeline, notes or email, in a draft, a rewrite or a retry', async () => {
     const a = script('bad', good), b = script('bad', { text: 'New.', material_used: [], questions: [] });
     await writeDraft(intake(secret), a.model);

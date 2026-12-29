@@ -25,6 +25,11 @@ describe('sign in', () => {
     expect((await refused(signIn('sam@example.com', SALES, 'ip3'))).status).toBe(429);
     await signIn('sam@example.com', SALES, 'another-address');
   });
+  it('correct sign-ins never lock an office that shares one address', async () => { for (let n = 0; n < 25; n++) await signIn('sam@example.com', SALES, 'office'); });
+  it('wrong tries with many different emails still lock the address, and one correct sign-in does not clear them', async () => {
+    for (let n = 0; n < 19; n++) await refused(signIn(`x${n}@example.com`, 'wrong', 'attack')); await signIn('sam@example.com', SALES, 'attack');
+    expect((await refused(signIn('y@example.com', 'wrong', 'attack'))).status).toBe(401); expect((await refused(signIn('z@example.com', 'wrong', 'attack'))).status).toBe(429);
+  });
   for (const [name, change] of [['blank password', { DEMO_SALES_PASSWORD: '' }], ['short password', { DEMO_SALES_PASSWORD: 'short' }], ['same email twice', { DEMO_APPROVER_EMAIL: 'sam@example.com' }], ['short secret', { SESSION_SECRET: 'abc' }]] as const)
     it(`refuses to run with a ${name}`, async () => { Object.assign(process.env, change); expect((await refused(signIn('sam@example.com', '', 'ip4'))).code).toBe('auth_setup'); });
 });

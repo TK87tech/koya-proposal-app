@@ -29,6 +29,7 @@ export const IntakeSchema = z.object({
   salesperson_name: line(120),
   client_needs_summary: t(4000),
   project_scope: t(4000),
+  exclusions: t(2000),
   goals_and_objectives: t(4000),
   recommended_services: t(4000),
   timeline_status: z.enum(['', 'agreed', 'not_agreed']).default(''),
@@ -56,7 +57,7 @@ export const isEmail = (s: string) => /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[a-z]{2,}$/i.
 const isDate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s;
 
 /** Today's date where the sales team works. */
-const localDay = (d: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: process.env.APP_TIMEZONE || 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+export const localDay = (d: Date) => new Intl.DateTimeFormat('en-CA', { timeZone: process.env.APP_TIMEZONE || 'Africa/Lagos', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
 
 /** What is missing or too vague to use. "write" stops the draft, "submit" stops approval. */
 export function findGaps(i: Intake, today = new Date()): Gap[] {
