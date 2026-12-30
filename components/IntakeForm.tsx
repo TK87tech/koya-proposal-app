@@ -3,7 +3,7 @@ import Link from 'next/link';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { EXAMPLE, FIELD, fieldName } from '@/lib/fields';
 import { CURRENCIES, findGaps, IntakeSchema, type Intake } from '@/lib/intake';
-import { act, post, type Failed } from './post';
+import { act, canReload, post, type Failed } from './post';
 import { Problem } from './Problem';
 
 type Key = keyof Intake;
@@ -17,6 +17,8 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
   const [start] = useState(() => asText(initial ?? { salesperson_name: me }));
   const [v, setV] = useState(start), [base, setBase] = useState(edit?.base ?? 0);
   const [busy, setBusy] = useState(''), [error, setError] = useState<Failed | null>(null), [bad, setBad] = useState<Record<string, string>>({}), [file, setFile] = useState('');
+  // Set when the answers are saved but the draft request got no answer and the saved page cannot be opened yet.
+  const [saved, setSaved] = useState('');
   const leaving = useRef(false), top = useRef<HTMLDivElement>(null);
   const changed = KEYS.filter((k) => v[k] !== start[k]);
 
@@ -29,7 +31,9 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
   const go = (path: string) => { leaving.current = true; location.assign(path); };
 
   async function save(e: FormEvent, write: boolean) {
-    e.preventDefault(); setError(null); setBad({});
+    e.preventDefault();
+    if (saved) return; // Already saved once. A second save would create a second proposal.
+    setError(null); setBad({});
     // The same reading rules as on the server, so an unclear number is shown beside its field at once.
     const read = IntakeSchema.safeParse(v);
     if (!read.success) { setBad(Object.fromEntries(read.error.issues.map((x) => [String(x.path[0]), x.message]))); show(); return; }
@@ -42,9 +46,16 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
     } else {
       const r = await post<{ id: string; version: number }>('/api/proposals', { intake: v });
       if (r.error) return failed(r.error);
-      // If writing fails, the answers are already saved and the next page shows why.
-      if (write && !findGaps(read.data).some((g) => g.level === 'write')) await act(r.data.id, 'draft', r.data.version);
-      go(`/proposals/${r.data.id}`);
+      let path = `/proposals/${r.data.id}`;
+      // If writing fails, the answers are already saved. The next page shows the reason from the history. A lost connection is not in the history, so it is passed on.
+      if (write && !findGaps(read.data).some((g) => g.level === 'write')) {
+        const d = await act(r.data.id, 'draft', r.data.version);
+        if (d.error && ['offline', 'unexpected', 'db_down'].includes(d.error.code)) {
+          path += '?draft=unknown';
+          if (!(await canReload(r.data.id))) { leaving.current = true; setSaved(path); return failed({ code: 'ai_unknown_form', message: 'Your answers are saved, but the request for the draft got no answer.' }); }
+        }
+      }
+      go(path);
     }
   }
   function failed(x: Failed) { setBusy(''); setError(x); if (x.fields) setBad(x.fields as Record<string, string>); show(); }
@@ -102,20 +113,20 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
         {v.timeline_status === 'agreed' && <>{line('timeline_min', 'A whole number, like 4.', { inputMode: 'numeric' })}{pick('timeline_unit', [['days', 'Days'], ['weeks', 'Weeks'], ['months', 'Months']])}{line('timeline_max', 'Only for a range.', { inputMode: 'numeric' })}</>}
         {area('timeline_notes', 'The client will see this note.', 2, 1500)}
       </>)}
-      {group('Price', 'The app prints this in the proposal itself. The writer is never told the price.', <>
+      {group('Price', 'The app prints this in the proposal itself. The price fields are never sent to the writer.', <>
         {pick('pricing_status', [['agreed', 'Agreed with the client'], ['not_agreed', 'Not agreed yet']])}
         {v.pricing_status === 'agreed' && <>{pick('fee_basis', [['one_time', 'One-time fee'], ['monthly', 'Monthly fee'], ['hourly', 'Hourly rate']])}{line('fee_min', 'Like 6000 or 6,000.50.', { inputMode: 'decimal' })}{pick('currency', CURRENCIES.map((c) => [c, c]))}{line('fee_max', 'Only for a range.', { inputMode: 'decimal' })}</>}
         {area('pricing_notes', 'The client will see this note.', 2, 1500)}
-        {line('private_budget', 'For the team only. Never sent to the writer and never shown to the client.')}
+        {line('private_budget', 'For the team only. This field is never sent to the writer and never shown to the client.')}
       </>)}
       {group('Supporting material', 'Optional. An email, notes or an old proposal that helps the writer.', <>
-        <p className="notice warn wide">This text is sent to the writer as it is. Remove the client&apos;s private budget and anything confidential first.</p>
+        <p className="notice warn wide">This text is sent to the writer. The exact price, budget and client email are removed where they can be recognised, but not every wording is. Leave out anything private.</p>
         <div className="field"><label htmlFor="file">Read a file</label><p className="hint">.txt, .md, .docx or .pdf, up to 4 MB. It replaces the text below.</p><input id="file" type="file" accept=".txt,.md,.docx,.pdf" disabled={busy !== ''} onChange={(e) => { void upload(e.target.files?.[0]); e.target.value = ''; }} />{(busy === 'file' || file) && <p className="hint" role="status">{busy === 'file' ? 'Reading the file' : file}</p>}</div>
         {line('supporting_name', 'For example "Email from Ada, 12 December".')}
-        {area('supporting_material', 'The writer reads this as reference only. Leave out budgets and anything private.', 6, 30000)}
+        {area('supporting_material', 'The writer reads this as reference only.', 6, 30000)}
       </>)}
       <div className="actions">
-        {edit ? <><button className="main" disabled={busy !== '' || !changed.length}>{busy ? 'Saving' : 'Save as a new version'}</button><Link className="button" href={`/proposals/${edit.id}`}>Back without saving</Link></>
+        {saved ? <a className="button main" href={saved}>Open the saved proposal</a> : edit ? <><button className="main" disabled={busy !== '' || !changed.length}>{busy ? 'Saving' : 'Save as a new version'}</button><Link className="button" href={`/proposals/${edit.id}`}>Back without saving</Link></>
           : <><button className="main" disabled={busy !== ''}>{busy === 'write' ? 'Writing the draft' : 'Save and write the draft'}</button><button type="button" disabled={busy !== ''} onClick={(e) => save(e, false)}>{busy === 'save' ? 'Saving' : 'Save for later'}</button></>}
         {Object.keys(bad).length > 0 && <p className="bad">Check: {Object.keys(bad).map(fieldName).join(', ')}.</p>}
       </div>

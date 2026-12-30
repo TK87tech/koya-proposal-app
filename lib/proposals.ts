@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from 'crypto';
 import type { PoolClient } from 'pg';
-import { reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type Call, type LogCall, type Model, type Quote } from './ai';
+import { currentQuotes, materialHash, reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type Call, type LogCall, type Model, type Quote, type WrittenFrom } from './ai';
 import { loadUser, mustBeApprover, type User } from './auth';
-import { checkProposal, type Flag } from './checks';
+import { checkProposal, flag, type Flag } from './checks';
 import { pool, q, tx, type Q } from './db';
 import { currentSender, proposalEmail, SendRefused, type Sender } from './email';
 import { AppError, isDbDown } from './errors';
@@ -16,7 +16,7 @@ import { feeTerm, timelineTerm } from './terms';
  * Every write names the version it started from. Versions are added, never changed.
  */
 export type Status = 'draft' | 'submitted' | 'changes_requested' | 'approved';
-export interface AiNotes { simulated?: boolean; questions: string[]; material_used: Quote[] }
+export interface AiNotes { simulated?: boolean; questions: string[]; material_used: Quote[]; written_from?: WrittenFrom }
 export interface Version { version: number; intake: Intake; sections: Sections; ai: AiNotes; content_hash: string; change: string; created_by: string; created_at: Date }
 interface Row { id: string; ref: string; created_by: string; status: Status; current_version: number }
 export interface Delivery { id: string; proposal_id: string; version: number; recipient: string; reference: string; public_token: string; link_active: boolean; status: 'sending' | 'sent' | 'failed' | 'uncertain'; detail: string; provider_id: string | null; pdf_sha256: string | null; updated_at: Date }
@@ -80,13 +80,21 @@ function readIntake(raw: unknown): Intake {
   throw new AppError(422, `Some answers cannot be read: ${Object.entries(fields).map(([k, m]) => `${k}: ${m}`).join(' ')}`, 'bad_input', { fields });
 }
 
+/** Sections written from other material than what is there now. A person compares them once for each new material and text. Nothing is rewritten. */
+function materialChanged(v: Version): Flag[] {
+  const hash = materialHash(v.intake), old = AI_SECTIONS.filter((k) => v.ai.written_from?.[k] && v.ai.written_from[k] !== hash && v.sections[k].trim());
+  if (!old.length) return [];
+  const text = createHash('sha256').update(old.map((k) => v.sections[k]).join('|')).digest('hex');
+  return [flag('general', 'material_changed', 'confirm', `The supporting material changed after this text was written. Compare it with: ${old.map((k) => SECTION_TITLES[k]).join(', ')}. Is everything still right?`, '', hash + text)];
+}
+
 export interface Review { gaps: Gap[]; flags: (Flag & { confirmed_by: string | null })[]; ready: boolean }
 async function review(id: string, v: Version, c?: Q): Promise<Review> {
   const done = await q<{ flag_id: string; name: string }>('select f.flag_id, u.name from confirmations f join users u on u.id = f.confirmed_by where f.proposal_id = $1', [id], c);
   const names = new Map(done.map((d) => [d.flag_id, d.name]));
   const gaps = findGaps(v.intake);
   // Only "confirm" can be confirmed. A "block" must be corrected.
-  const flags = checkProposal(v.intake, v.sections, reviewQuestions(v.ai)).map((f) => ({ ...f, confirmed_by: f.severity === 'confirm' ? names.get(f.id) ?? null : null }));
+  const flags = [...materialChanged(v), ...checkProposal(v.intake, v.sections, reviewQuestions(v.ai, v.intake))].map((f) => ({ ...f, confirmed_by: f.severity === 'confirm' ? names.get(f.id) ?? null : null }));
   return { gaps, flags, ready: !gaps.length && flags.every((f) => f.severity === 'confirm' && f.confirmed_by) };
 }
 async function mustBeReady(id: string, v: Version, c: Q) {
@@ -137,19 +145,24 @@ export async function saveEdit(userId: string, id: string, base: number, edit: {
 
 /** Counts the request, runs the writer outside any transaction, and logs a failure. */
 async function runWriter<T>(userId: string, id: string, base: number, what: string, work: (v: Version, log: LogCall) => Promise<T>): Promise<T> {
-  const { u, v } = await tx(async (c) => {
+  const begin = () => tx(async (c) => {
     const user = await loadUser(userId, c), p = await lock(c, id), version = await mustBeCurrent(c, p, base);
     stopIfMissing(version.intake);
     await countToday(c, 'ai_request', 'DAILY_GENERATION_LIMIT', 40, 'AI drafts');
     await event(c, id, base, user.name, 'ai_request', `${what} requested`);
     return { u: user, v: version };
   });
+  const { u, v } = await begin().catch(async (e) => {
+    // Refused requests are not in the history by themselves. This one is, so the proposal page can say why there is no draft.
+    if (e instanceof AppError && e.code === 'daily_limit') await loadUser(userId, pool()).then((x) => event(pool(), id, base, x.name, 'ai_failed', `${what} failed. ${e.message}`, false, { code: e.code })).catch(() => {});
+    throw e;
+  });
   const calls: Call[] = [];
   // To the server log at once, and to the history afterwards, so the cost is known even if the database fails.
   const log: LogCall = (call) => { calls.push(call); console.log(JSON.stringify({ at: 'claude_call', proposal: id, ...call })); };
   try { return await work(v, log); } catch (e) {
     const reason = e instanceof AppError ? String(e.extra.reason ?? e.message) : 'Unexpected error';
-    await event(pool(), id, base, u.name, 'ai_failed', `${what} failed. Nothing was changed.`, false, { reason }).catch(() => {});
+    await event(pool(), id, base, u.name, 'ai_failed', `${what} failed. ${e instanceof AppError ? e.message : 'Nothing was changed.'}`, false, { reason, code: e instanceof AppError ? e.code : 'ai_failed' }).catch(() => {});
     throw e;
   } finally {
     for (const call of calls) {
@@ -172,13 +185,14 @@ async function keep(userId: string, id: string, base: number, text: Partial<Sect
         // A new full draft replaces the old questions, because the text they were about is gone. A rewrite of one section adds to them.
         questions: whole ? ai.questions : [...new Set([...now.ai.questions, ...ai.questions])],
         material_used: [...now.ai.material_used.filter((m) => !(m.section in text)), ...ai.material_used],
+        written_from: { ...now.ai.written_from, ...ai.written_from },
       };
       return { saved: 'version', version: await addVersion(c, p, u, now.intake, { ...now.sections, ...text }, notes, change) };
     }
     // Someone edited while the text was being written. Their edit stays, and the new text waits as a suggestion.
     const suggestions: string[] = [];
     for (const [section, body] of Object.entries(text)) {
-      const notes = { ...ai, material_used: ai.material_used.filter((m) => m.section === section) };
+      const notes = { ...ai, material_used: ai.material_used.filter((m) => m.section === section), written_from: { [section]: ai.written_from?.[section as keyof WrittenFrom] } };
       const [s] = await q<{ id: string }>('insert into suggestions (proposal_id, base_version, section, body, ai, created_by) values ($1, $2, $3, $4, $5, $6) returning id', [id, base, section, body, notes, u.id], c);
       suggestions.push(s.id);
     }
@@ -204,7 +218,7 @@ export async function decideSuggestion(userId: string, id: string, base: number,
     const [s] = isId(suggestionId) ? await q<{ section: SectionKey; body: string; ai: AiNotes }>("update suggestions set status = $3 where id = $1 and proposal_id = $2 and status = 'open' returning section, body, ai", [suggestionId, id, use ? 'used' : 'dismissed'], c) : [];
     if (!s) throw new AppError(409, 'This suggestion was already used or dismissed.', 'suggestion_closed');
     if (!use) { await event(c, id, base, u.name, 'suggestion', `Suggestion dismissed: ${SECTION_TITLES[s.section]}`); return { version: base }; }
-    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used] };
+    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used], written_from: { ...now.ai.written_from, ...s.ai.written_from } };
     return { version: await addVersion(c, p, u, now.intake, { ...now.sections, [s.section]: s.body }, ai, `Used a suggestion: ${SECTION_TITLES[s.section]}`) };
   });
 }
@@ -280,8 +294,8 @@ const forClient = (ref: string, v: Version): ClientProposal => ({
   ref, version: v.version, simulated: !!v.ai.simulated, prepared: v.created_at, company_name: v.intake.company_name, client_name: v.intake.client_name, salesperson_name: v.intake.salesperson_name,
   sections: v.sections, fee: feeTerm(v.intake), timeline: timelineTerm(v.intake),
 });
-/** `beforeRecord` is only used to test what happens when the result cannot be saved. */
-export interface SendTools { makePdf: (p: ClientProposal) => Promise<Buffer>; send?: Sender; timeoutMs?: number; beforeRecord?: () => void }
+/** `beforeDocument` and `beforeRecord` are only used to test failures of the document and of the log. */
+export interface SendTools { makePdf: (p: ClientProposal) => Promise<Buffer>; send?: Sender; timeoutMs?: number; beforeDocument?: () => void; beforeRecord?: () => void }
 export interface SendResult { status: 'sent'; reference: string; already: boolean }
 
 /** After 2 minutes without a result, we do not know if the email left. */
@@ -301,6 +315,9 @@ async function claim(userId: string, id: string, base: number): Promise<Claim> {
     // Returned, not thrown, so that a change to "uncertain" above is saved.
     if (d?.status === 'sending') return { problem: new AppError(409, 'This proposal is being sent now. Wait a moment.', 'sending', { reference: d.reference }) };
     if (d?.status === 'uncertain') return { problem: uncertain(d.reference) };
+    // An older email may still have left. Sending the new version now could give the client two different proposals.
+    const [older] = await q<{ reference: string }>("select reference from deliveries where proposal_id = $1 and version <> $2 and status in ('sending', 'uncertain') order by version limit 1", [id, base], c);
+    if (older) return { problem: new AppError(409, `We do not know yet if an earlier email left. Look for reference ${older.reference} in the Sent folder and record what you found. This version was not sent.`, 'earlier_unresolved', { reference: older.reference }) };
     const approval = await mustBeApproved(c, p, v);
     await countToday(c, 'send_started', 'DAILY_EMAIL_LIMIT', 20, 'emails');
     if (d) [d] = await q<Delivery>(`update deliveries set status = 'sending', detail = '', link_active = true, updated_at = now() where id = $1 returning ${DELIVERY}`, [d.id], c);
@@ -336,6 +353,7 @@ export async function sendProposal(userId: string, id: string, base: number, too
   // The document is made and stored before the email. If anything fails here, nothing was sent.
   let pdf: Buffer, sha: string;
   try {
+    tools.beforeDocument?.();
     const [old] = await q<{ pdf: Buffer | null }>('select pdf from deliveries where id = $1', [d.id]);
     pdf = old.pdf ?? await tools.makePdf(forClient(ref, v));
     sha = createHash('sha256').update(pdf).digest('hex');
@@ -386,9 +404,12 @@ export async function resolveDelivery(userId: string, id: string, version: numbe
 export async function copyLink(userId: string, id: string, version: number): Promise<{ token: string }> {
   return tx(async (c) => {
     const u = await loadUser(userId, c);
-    await lock(c, id);
-    const [d] = await q<{ public_token: string }>('update deliveries set link_active = true where proposal_id = $1 and version = $2 returning public_token', [id, version], c);
+    const p = await lock(c, id);
+    const [d] = await q<{ public_token: string; link_active: boolean }>('select public_token, link_active from deliveries where proposal_id = $1 and version = $2', [id, version], c);
     if (!d) throw new AppError(409, 'There is no link yet. Send the approved proposal first.', 'no_link');
+    // The link is off only if the client never got it. A replaced version must not be shared for the first time.
+    if (version !== p.current_version && !d.link_active) throw new AppError(409, `Version ${version} was never sent and is no longer the current version, so its link cannot be shared.`, 'old_version');
+    await q('update deliveries set link_active = true where proposal_id = $1 and version = $2', [id, version], c);
     await event(c, id, version, u.name, 'link_copied', 'Link copied by hand. This does not mean the client received it.');
     return { token: d.public_token };
   });
@@ -403,6 +424,8 @@ export async function readByLink(token: string): Promise<ClientProposal> {
   return forClient(d.ref, await getVersion(d.proposal_id, d.version));
 }
 
+/** False when the link was shared by hand before a document was saved. */
+export const linkHasPdf = async (token: string) => (await q('select 1 from deliveries where public_token = $1 and link_active and pdf is not null', [String(token)])).length > 0;
 /** The exact bytes that were attached to the email. */
 export async function pdfByLink(token: string): Promise<{ pdf: Buffer; reference: string }> {
   const [d] = await q<{ pdf: Buffer | null; reference: string }>('select pdf, reference from deliveries where public_token = $1 and link_active', [String(token)]);
@@ -431,17 +454,19 @@ export async function getProposal(id: string) {
     review(id, v),
     q<Delivery & { simulated: boolean }>(`select ${DELIVERY}, exists (select 1 from simulated_outbox o where o.reference = deliveries.reference) as simulated from deliveries where proposal_id = $1 order by version desc`, [id]),
     q<{ id: string; section: SectionKey; body: string; base_version: number }>("select id, section, body, base_version from suggestions where proposal_id = $1 and status = 'open' order by created_at", [id]),
-    q<{ type: string; ok: boolean; message: string; actor: string; version: number; created_at: Date }>('select type, ok, message, actor, version, created_at from events where proposal_id = $1 order by id desc limit 200', [id]),
+    q<{ type: string; ok: boolean; message: string; actor: string; version: number; created_at: Date; code: string | null }>("select type, ok, message, actor, version, created_at, detail->>'code' as code from events where proposal_id = $1 order by id desc limit 200", [id]),
     q<{ version: number; decision: 'approved' | 'changes_requested'; note: string; name: string; created_at: Date }>('select a.version, a.decision, a.note, u.name, a.created_at from approvals a join users u on u.id = a.approver_id where a.proposal_id = $1 order by a.created_at desc limit 20', [id]),
     q<{ id: string; name: string }>('select id, name from users where id = any($1)', [[p.created_by, v.created_by]]),
   ]);
   const name = (x: string) => people.find((u) => u.id === x)?.name ?? '';
-  return { ...p, author: name(p.created_by), last_editor: name(v.created_by), current: v, review: r, deliveries, suggestions, events, approvals };
+  return { ...p, author: name(p.created_by), last_editor: name(v.created_by), current: v, quotes: currentQuotes(v.ai, v.intake), review: r, deliveries, suggestions, events, approvals };
 }
 
 /** The central log. */
-export const listProposals = () => q<{ id: string; ref: string; status: Status; current_version: number; company_name: string; client_name: string; author: string; delivery: Delivery['status'] | null; simulated: boolean; updated_at: Date }>(
+export const listProposals = () => q<{ id: string; ref: string; status: Status; current_version: number; company_name: string; client_name: string; author: string; delivery: Delivery['status'] | null; simulated: boolean; open_reference: string | null; open_status: Delivery['status'] | null; updated_at: Date }>(
   `select p.id, p.ref, p.status, p.current_version, v.intake->>'company_name' as company_name, v.intake->>'client_name' as client_name, u.name as author,
-     case when d.status = 'sending' and d.updated_at < now() - interval '2 minutes' then 'uncertain' else d.status end as delivery, exists (select 1 from simulated_outbox o where o.reference = d.reference) as simulated, p.updated_at
+     case when d.status = 'sending' and d.updated_at < now() - interval '2 minutes' then 'uncertain' else d.status end as delivery, exists (select 1 from simulated_outbox o where o.reference = d.reference) as simulated, p.updated_at,
+     x.reference as open_reference, case when x.updated_at < now() - interval '2 minutes' then 'uncertain' else x.status end as open_status
    from proposals p join versions v on v.proposal_id = p.id and v.version = p.current_version join users u on u.id = p.created_by
-   left join deliveries d on d.proposal_id = p.id and d.version = p.current_version order by p.updated_at desc limit 200`);
+   left join deliveries d on d.proposal_id = p.id and d.version = p.current_version
+   left join lateral (select reference, status, updated_at from deliveries o where o.proposal_id = p.id and o.version <> p.current_version and o.status in ('sending', 'uncertain') order by o.version limit 1) x on true order by p.updated_at desc limit 200`);

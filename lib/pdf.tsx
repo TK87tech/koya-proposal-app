@@ -1,16 +1,14 @@
-import { join } from 'path';
 import { Document, Font, Page, renderToBuffer, StyleSheet, Text, View } from '@react-pdf/renderer';
 import type { ReactNode } from 'react';
+import { FONTS, fontFile, printed } from './fonts';
 import type { ClientProposal } from './proposals';
 import type { Term } from './terms';
 import { blocks, showDate } from './text';
 
-// Full fonts, so names such as Anyanwụ print correctly. The built-in PDF fonts only know Western European letters.
-const font = (file: string) => join(process.cwd(), 'assets', 'fonts', file);
-Font.register({ family: 'Sans', fonts: [{ src: font('HankenGrotesk_400Regular.ttf') }, { src: font('HankenGrotesk_650SemiBold.ttf'), fontWeight: 600 }] });
-// Hanken Grotesk has no naira sign, so letters it does not have come from Public Sans.
-Font.register({ family: 'Spare', fonts: [{ src: font('PublicSans_400Regular.ttf') }, { src: font('PublicSans_600SemiBold.ttf'), fontWeight: 600 }] });
-Font.registerHyphenationCallback((word) => [word]);
+Font.register({ family: 'Sans', fonts: [{ src: fontFile(FONTS.regular[0]) }, { src: fontFile(FONTS.bold[0]), fontWeight: 600 }] });
+Font.register({ family: 'Spare', fonts: [{ src: fontFile(FONTS.regular[1]) }, { src: fontFile(FONTS.bold[1]), fontWeight: 600 }] });
+// Words are never split, except one that is too long for a line, such as a link. Otherwise its end would leave the page.
+Font.registerHyphenationCallback((word) => (word.length > 40 ? word.match(/.{1,20}/gsu)! : [word]));
 
 const INK = '#101b30', MUTED = '#55627a', LINE = '#dfe4ec', ACCENT = '#1d4fd7';
 // Set on each text, together with its size, never on the page or a box: there it is applied twice, and page numbers disappear.
@@ -33,13 +31,26 @@ const s = StyleSheet.create({
   mark2: { color: '#b3261e', fontWeight: 600, fontSize: 9.5, marginTop: 8 },
 });
 
+/** Shorter pieces stay together. Longer ones must continue on the next page, or their end would be lost. */
+const SHORT = 500;
 const Prose = ({ text }: { text: string }) => blocks(text).map((b, n) => b.type === 'text' ? <Text key={n} style={s.p}>{b.text}</Text>
-  : <View key={n} style={{ marginBottom: 4 }}>{b.items.map((x, m) => <View key={m} style={s.item} wrap={false}><Text style={s.mark}>{x.mark}</Text><Text style={s.itemText}>{x.text}</Text></View>)}</View>);
-const Section = ({ title, children, whole = false }: { title: string; children: ReactNode; whole?: boolean }) => <View wrap={!whole}><Text style={s.h2} minPresenceAhead={70}>{title}</Text>{children}</View>;
-const TermBlock = ({ t }: { t: Term }) => <><View style={s.term} wrap={false}><Text style={s.meta}>{t.label}</Text><Text style={s.termValue}>{t.value}</Text></View><Prose text={t.note} /></>;
+  : <View key={n} style={{ marginBottom: 4 }}>{b.items.map((x, m) => <View key={m} style={s.item} wrap={x.text.length > SHORT}><Text style={s.mark}>{x.mark}</Text><Text style={s.itemText}>{x.text}</Text></View>)}</View>);
+const Section = ({ title, children }: { title: string; children: ReactNode }) => <View><Text style={s.h2} minPresenceAhead={70}>{title}</Text>{children}</View>;
+/** The heading and the term always stay together. A short note stays with them, a long one continues on the next page. */
+function TermSection({ title, t }: { title: string; t: Term }) {
+  const long = t.note.length > SHORT || t.note.split('\n').length > 8;
+  return <View><View wrap={false}><Text style={s.h2}>{title}</Text><View style={s.term}><Text style={s.meta}>{t.label}</Text><Text style={s.termValue}>{t.value}</Text></View>{!long && <Prose text={t.note} />}</View>{long && <Prose text={t.note} />}</View>;
+}
+
+const printable = (p: ClientProposal): ClientProposal => ({
+  ...p, company_name: printed(p.company_name), client_name: printed(p.client_name), salesperson_name: printed(p.salesperson_name),
+  fee: { ...p.fee, note: printed(p.fee.note) }, timeline: { ...p.timeline, note: printed(p.timeline.note) },
+  sections: Object.fromEntries(Object.entries(p.sections).map(([k, v]) => [k, printed(v)])) as ClientProposal['sections'],
+});
 
 /** Makes the client's document. `draft` marks a preview that is not approved, `label` is any other mark for the top. */
-export async function makePdf(p: ClientProposal, draft = false, label = ''): Promise<Buffer> {
+export async function makePdf(proposal: ClientProposal, draft = false, label = ''): Promise<Buffer> {
+  const p = printable(proposal);
   const marks = [label, draft && 'Draft for internal review, not approved', p.simulated && 'Test copy, the text was written in simulated mode'].filter(Boolean).join('. ');
   return renderToBuffer(
     <Document title={`Proposal for ${p.company_name}`} author="Koya Talent" language="en">
@@ -55,11 +66,45 @@ export async function makePdf(p: ClientProposal, draft = false, label = ''): Pro
         <Section title="2. Project scope"><Prose text={p.sections.scope} /></Section>
         <Section title="3. Recommended approach"><Prose text={p.sections.approach} /></Section>
         <Section title="4. Deliverables"><Prose text={p.sections.deliverables} /></Section>
-        <Section title="5. Timeline" whole><TermBlock t={p.timeline} /></Section>
-        <Section title="6. Pricing" whole><TermBlock t={p.fee} /></Section>
+        <TermSection title="5. Timeline" t={p.timeline} />
+        <TermSection title="6. Pricing" t={p.fee} />
         <Section title="7. Next steps"><Prose text={p.sections.next_steps} /></Section>
         <View style={{ marginTop: 10 }} wrap={false}><Text style={s.plain}>Warm regards,</Text><Text style={{ ...body, fontWeight: 600, marginTop: 4 }}>{p.salesperson_name}</Text><Text style={s.plain}>Koya Talent</Text></View>
         <View style={s.foot} fixed><Text>{p.ref}, version {p.version}</Text><Text render={({ pageNumber, totalPages }) => `Page ${pageNumber} of ${totalPages}`} /></View>
       </Page>
     </Document>);
+}
+
+/** Spaces and line breaks move when text is set in lines, and a hyphen appears where a very long word is split, so they are not compared. */
+const letters = (t: string) => t.normalize('NFKC').replace(/[\s\p{Cf}\p{Pd}]/gu, '');
+const prose = (t: string) => blocks(t).map((b) => (b.type === 'text' ? b.text : b.items.map((x) => x.mark + x.text).join(' '))).join(' ');
+
+/** Reads the finished PDF back and compares it with the approved proposal: every word, once, in the right order. */
+export async function checkPdf(pdf: Buffer, approved: ClientProposal): Promise<void> {
+  const p = printable(approved);
+  const { extractText, getDocumentProxy } = await import('unpdf');
+  const { text: pages } = await extractText(await getDocumentProxy(new Uint8Array(pdf)), { mergePages: false });
+  const foot = (n: number) => letters(`${p.ref}, version ${p.version}Page ${n + 1} of ${pages.length}`);
+  const found = pages.map((t, n) => letters(t).replace(foot(n), '')).join('');
+  const parts: [string, string][] = [
+    ['names', `Proposal for ${p.company_name} Prepared for ${p.client_name} Prepared by ${p.salesperson_name} Date: ${showDate(p.prepared)}`],
+    ['introduction', `1. Introduction ${prose(p.sections.introduction)}`], ['project scope', `2. Project scope ${prose(p.sections.scope)}`], ['recommended approach', `3. Recommended approach ${prose(p.sections.approach)}`], ['deliverables', `4. Deliverables ${prose(p.sections.deliverables)}`],
+    ['timeline', `5. Timeline ${p.timeline.label} ${p.timeline.value} ${prose(p.timeline.note)}`], ['pricing', `6. Pricing ${p.fee.label} ${p.fee.value} ${prose(p.fee.note)}`],
+    ['next steps', `7. Next steps ${prose(p.sections.next_steps)}`], ['signature', `Warm regards, ${p.salesperson_name} Koya Talent`],
+  ];
+  // Only our own name and marks, such as "Test copy", may stand before the title.
+  let at = found.indexOf(letters(parts[0][1]));
+  if (at < 0) throw new Error('the names in the PDF are not the same as in the approved text');
+  for (const [name, text] of parts) {
+    const want = letters(text);
+    if (!found.startsWith(want, at)) throw new Error(`the ${name} in the PDF is not the same as in the approved text`);
+    at += want.length;
+  }
+  if (at !== found.length) throw new Error('the PDF is not the same as the approved text');
+}
+/** For sending: a document that is not complete is an error, so it is never saved or sent. */
+export async function makeCheckedPdf(p: ClientProposal): Promise<Buffer> {
+  const pdf = await makePdf(p);
+  await checkPdf(pdf, p);
+  return pdf;
 }

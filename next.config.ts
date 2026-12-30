@@ -7,6 +7,8 @@ const config: NextConfig = {
   agentRules: false,
   experimental: { agentUpgrade: false },
   turbopack: { root: import.meta.dirname },
+  // It opens its own data files by path, which breaks when it is bundled.
+  serverExternalPackages: ['fontkit'],
   // The PDF reads its fonts from this folder while the app runs, so they must be uploaded with it.
   outputFileTracingIncludes: { '/**': ['./assets/fonts/*.ttf'] },
   headers: async () => [{

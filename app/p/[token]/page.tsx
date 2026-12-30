@@ -2,7 +2,7 @@ import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { ProposalPaper } from '@/components/ProposalPaper';
 import { AppError } from '@/lib/errors';
-import { readByLink } from '@/lib/proposals';
+import { linkHasPdf, readByLink } from '@/lib/proposals';
 
 export const metadata: Metadata = { title: 'Your proposal' };
 export const dynamic = 'force-dynamic';
@@ -14,7 +14,7 @@ export default async function ClientPage({ params }: { params: Promise<{ token: 
   return (
     <main className="client">
       {p.simulated && <p className="sim" role="note"><strong>Test copy.</strong> This text was written in simulated mode and is not a real offer.</p>}
-      <ProposalPaper p={p} pdf={`/p/${token}/pdf`} />
+      <ProposalPaper p={p} pdf={await linkHasPdf(token) ? `/p/${token}/pdf` : undefined} />
     </main>
   );
 }

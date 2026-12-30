@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import { unprintable } from './fonts';
 import type { Intake } from './intake';
 import { SECTION_TITLES, SECTIONS, type Sections } from './sections';
 import { feeTerm, timelineTerm } from './terms';
@@ -180,7 +181,7 @@ function isCallDate(text: string, iso: string): boolean {
   return text.toLowerCase().includes(month) && nums[0] === d && (nums.length === 1 || nums[1] === y);
 }
 
-function flag(section: string, kind: string, severity: Flag['severity'], message: string, excerpt: string, key = ''): Flag {
+export function flag(section: string, kind: string, severity: Flag['severity'], message: string, excerpt: string, key = ''): Flag {
   // The message is part of the id. It names the confirmed terms, so when they change, an old confirmation no longer counts.
   const id = createHash('sha256').update([section, kind, key, excerpt, message].join('|')).digest('hex').slice(0, 16);
   return { id, section, kind, severity, message, excerpt };
@@ -334,6 +335,22 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
     }
   }
 
+  // The PDF would print other characters instead. Read from the text as typed, before any clean-up.
+  const printed: [string, string, string][] = [['general', 'the client name', rawIntake.client_name], ['general', 'the company name', rawIntake.company_name], ['general', 'the salesperson name', rawIntake.salesperson_name],
+    ...SECTIONS.map((k): [string, string, string] => [k, 'this section', rawSections[k] ?? '']), ['timeline', 'the timeline note', rawIntake.timeline_notes], ['pricing', 'the pricing note', rawIntake.pricing_notes]];
+  for (const [section, where, text] of printed) {
+    const chars = unprintable(text);
+    if (chars.length) out.push(flag(section, 'characters', 'block', `The PDF cannot print ${chars.length > 1 ? 'these characters' : 'this character'} in ${where}: ${chars.slice(0, 12).join(' ')}${chars.length > 12 ? ' and more' : ''}. Write it in Latin letters, or remove it.`, ''));
+  }
+
+  // A whole sentence from the supporting material may be an instruction or a private remark, so a person decides if the client may read it.
+  const simple = (t: string) => ` ${t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim()} `;
+  const source = uniq(sentences(rawIntake.supporting_material)).filter((l) => simple(l).trim().length >= 12 && simple(l).trim().includes(' '));
+  for (const k of SECTIONS) {
+    const text = simple(rawSections[k] ?? '');
+    for (const l of source) if (text.includes(simple(l))) out.push(flag(k, 'copied', 'confirm', 'This sentence is copied word for word from the supporting material. May the client read it?', l));
+  }
+
   // Notes are printed for the client. Code cannot understand every wording, so a person always compares them with the terms.
   const terms = `${feeTerm(i).label}: ${feeTerm(i).value}. ${timelineTerm(i).label}: ${timelineTerm(i).value}.`;
   for (const a of areas) if (a.note && a.text.trim()) out.push(flag(a.key, 'note_review', 'confirm', `The client will see this note. Does it agree with the confirmed terms? ${terms}`, a.text));
@@ -346,6 +363,10 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
       const all = moneyIn(l), numbers = numbersIn(l), every = intervalOf(l);
       const aboutMoney = all.length > 0 || PRICE_WORD.test(l) || numbers.some((v) => fees.includes(v));
       const b = billing(l, all);
+      // "The total is 9000": a price without a currency. Lengths of time, percentages and dates are not prices.
+      const plainText = [DURATION, PCT, DATE].reduce((t, re) => t.replace(re, ' '), l);
+      const noCurrency = !all.length && ([...plainText.matchAll(BARE_PRICE)].some((m) => toNumber(norm(m[1])) >= 10 && PRICE_TAIL.test(plainText.slice(m.index + m[0].length))) || (PRICE_WORD.test(plainText) && (plainText.match(PLAIN) ?? []).some((m) => /\d/.test(m) || toNumber(m) >= 10)));
+      if (noCurrency) return true;
       return all.some((m) => !isFee(asMoney(m), all.map(asMoney))) || (b.wrong && !b.clientWork) || (aboutMoney && numbers.length > 0 && !sameCurrency(currencyOf(l), ours))
         || (numbers.some((v) => fees.includes(v)) && every !== null && !(BASIS[i.fee_basis] ?? []).includes(every));
     }).map(quote));

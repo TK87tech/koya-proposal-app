@@ -12,7 +12,7 @@ export default async function List({ searchParams }: { searchParams: Promise<{ s
   await pageUser();
   const { show = '', q = '' } = await searchParams, all = await listProposals();
   type Item = (typeof all)[number];
-  const inView = (p: Item, v: string) => v === '' || (v === 'draft' ? p.status === 'draft' || p.status === 'changes_requested' : v === 'sent' ? p.delivery === 'sent' : v === 'trouble' ? p.delivery === 'failed' || p.delivery === 'uncertain' : p.status === v);
+  const inView = (p: Item, v: string) => v === '' || (v === 'draft' ? p.status === 'draft' || p.status === 'changes_requested' : v === 'sent' ? p.delivery === 'sent' : v === 'trouble' ? p.delivery === 'failed' || p.delivery === 'uncertain' || !!p.open_reference : p.status === v);
   const find = String(q).trim().toLowerCase();
   const rows = all.filter((p) => inView(p, show) && (!find || `${p.ref} ${p.company_name} ${p.client_name} ${p.author}`.toLowerCase().includes(find)));
   return (
@@ -29,7 +29,7 @@ export default async function List({ searchParams }: { searchParams: Promise<{ s
             <tr key={p.id}>
               <td data-l="Company"><Link href={`/proposals/${p.id}`}>{p.company_name || 'No company yet'}</Link><small>{p.ref}{p.client_name && `, ${p.client_name}`}</small></td>
               <td data-l="Status"><Status value={p.status} /></td>
-              <td data-l="Email">{p.delivery ? <Status value={p.delivery} simulated={p.simulated} /> : <span className="muted">Not sent yet</span>}</td>
+              <td data-l="Email"><span>{p.delivery ? <Status value={p.delivery} simulated={p.simulated} /> : !p.open_reference && <span className="muted">Not sent yet</span>}{p.open_status && <><Status value={p.open_status} /><small>Earlier email {p.open_reference}</small></>}</span></td>
               <td data-l="Created by">{p.author}</td>
               <td data-l="Last change">{showDate(p.updated_at, true)}<small>Version {p.current_version}</small></td>
             </tr>))}</tbody>

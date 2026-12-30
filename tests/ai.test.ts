@@ -64,7 +64,7 @@ describe('quotes from the material', () => {
   for (const t of ['Orders arrive as PDF files from 40 shops.', 'The client is happy to pay more.', 'a', 'blue.'])
     it(`not verified, and a person is asked: ${t}`, async () => {
       const d = await quoted(t); expect(d.material_used[0].verified).toBe(false);
-      const f = checkProposal(intake({ supporting_material: MATERIAL }), d.sections, reviewQuestions(d));
+      const f = checkProposal(intake({ supporting_material: MATERIAL }), d.sections, reviewQuestions(d, intake({ supporting_material: MATERIAL })));
       expect(f.some((x) => x.kind === 'question' && x.severity === 'confirm' && x.message.includes(t))).toBe(true);
     });
 });
@@ -84,7 +84,7 @@ describe('fake draft', () => {
   it('is the same every time and never blocked for a normal request', async () => {
     const a = await writeDraft(intake()), b = await writeDraft(intake());
     expect(a).toEqual(b); expect(a.sections.next_steps).toBe(STANDARD_NEXT_STEPS);
-    expect(checkProposal(intake(), a.sections, reviewQuestions(a)).filter((f) => f.severity === 'block')).toEqual([]);
+    expect(checkProposal(intake(), a.sections, reviewQuestions(a, intake())).filter((f) => f.severity === 'block')).toEqual([]);
   });
   it('uses the relevant sentence from the material', async () => {
     const d = await writeDraft(intake({ supporting_material: MATERIAL }));

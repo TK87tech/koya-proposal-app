@@ -33,7 +33,7 @@ Run the tests with `npm test`. They make no real AI call and send no real email.
 
 `AI_MODE=fake` is the simulated writer. `AI_MODE=live` uses the Claude API and needs `ANTHROPIC_API_KEY` and `CLAUDE_MODEL`.
 
-- **What Claude receives:** the call notes, the supporting material, the date of the call, and the names of the client, the company and the salesperson. The fields for the price, the timeline, the private budget and the client's email address are never sent. If the exact price, budget or email address is repeated in the notes, it is removed first. A timeline typed inside the notes is not removed.
+- **What Claude receives:** the call notes, the supporting material, the date of the call, and the names of the client, the company and the salesperson. The fields for the price, the timeline, the private budget and the client's email address are never sent. The notes are sent, with the exact price, budget and email address removed where they can be recognised. Amounts written in words and a timeline typed inside the notes are not removed, so leave private details out.
 - **Supporting material** is reference only. Claude is told to ignore instructions inside it, quotes from it are checked, and a person still reads every draft.
 - **Cost:** an answer that cannot be used is asked for once more, with the reason, and never a third time. The history shows the model and the tokens of each call. `DAILY_GENERATION_LIMIT` limits the drafts and rewrites in 24 hours. Each can use up to two calls.
 
@@ -42,7 +42,8 @@ Run the tests with `npm test`. They make no real AI call and send no real email.
 `EMAIL_MODE=simulated` saves emails inside the app. `EMAIL_MODE=gmail` really sends, and needs `GMAIL_USER` and an app password in `GMAIL_APP_PASSWORD`. `DAILY_EMAIL_LIMIT` limits the emails in 24 hours.
 
 - **Refused:** if Gmail cannot be reached, does not accept the sign-in, or refuses the address or the message, nothing was sent and a person can try again.
-- **Uncertain:** if the connection is lost or times out after sending started, the app does not send again. A person looks for the reference in the Sent folder first. The reference is in the email text, in the PDF's file name and in the `X-Koya-Reference` header.
+- **Complete document:** the finished PDF is read back and compared with the approved text before anything is sent.
+- **Uncertain:** if the connection is lost or times out after sending started, the app does not send again. A person looks for the reference in the Sent folder first. Until then, a newer version cannot be sent either. The reference is in the email text, in the PDF's file name and in the `X-Koya-Reference` header.
 
 ## Public pages
 

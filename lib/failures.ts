@@ -1,6 +1,6 @@
-import { currentSender, SendRefused } from './email';
+import { currentSender, SendRefused, simulatedSender, type Sender } from './email';
 import { AppError } from './errors';
-import { makePdf } from './pdf';
+import { makeCheckedPdf as makePdf } from './pdf';
 import type { SendTools } from './proposals';
 
 /** Failures that a signed-in person can cause on purpose, for the tests and the video. Off unless ALLOW_FAILURE_TESTS is "true". */
@@ -14,13 +14,16 @@ export function readFailure(raw: unknown, possible: Failure[]): Failure | null {
   return raw as Failure;
 }
 
-/** The normal tools, with one of them broken when a failure is being tested. The rest of the sending code does not know. */
+/** Contacts nobody. In Gmail mode a drill uses it, so a drill can never send a real email. */
+const nobody: Sender = async () => ({ id: 'drill' });
+
+/** The normal tools, or, for a drill, tools that fail on purpose and never include a real sender. */
 export function sendTools(failure: Failure | null): SendTools {
-  const send = currentSender();
-  if (failure === 'document') return { send, makePdf: async () => { throw new Error('simulated failure'); } };
+  if (!failure) return { makePdf, send: currentSender() };
+  const send = (process.env.EMAIL_MODE || 'simulated') === 'simulated' ? simulatedSender : nobody;
+  if (failure === 'document') return { makePdf, send, beforeDocument: () => { throw new Error('simulated failure'); } };
   if (failure === 'email') return { makePdf, send: async () => { throw new SendRefused('the address was refused (simulated failure)'); } };
   // The email is accepted, but the answer never arrives. This is the case where a second try would send twice.
   if (failure === 'timeout') return { makePdf, send: async (e) => { await send(e); throw new Error('No answer in time (simulated failure).'); } };
-  if (failure === 'log') return { makePdf, send, beforeRecord: () => { throw new Error('simulated failure'); } };
-  return { makePdf, send };
+  return { makePdf, send, beforeRecord: () => { throw new Error('simulated failure'); } };
 }
