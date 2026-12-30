@@ -96,7 +96,7 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
             <p className="row"><button type="button" className="main" onClick={() => { setBase(Number(error!.current_version)); setError(null); }}>Keep mine and continue</button><button type="button" onClick={() => go(`/proposals/${edit!.id}/answers`)}>Discard mine, load the saved answers</button></p>
           </div>)}
       </div>
-      {example && !edit && <p className="row"><button type="button" onClick={() => setV({ ...asText(EXAMPLE), date_of_call: today })}>Fill in a made-up example</button><span className="muted">Only offered in simulated mode.</span></p>}
+      {example && !edit && <p className="row"><button type="button" onClick={() => setV({ ...asText(EXAMPLE), date_of_call: today })}>Fill in a made-up example</button><span className="muted">A made-up client, for tests and demos only.</span></p>}
       {edit?.approved && <p className="notice warn">This version is approved. Any change here creates a new version that needs a new approval, even if only the email address changes.</p>}
 
       {group('The client', 'Who the proposal is for and where it goes.', <>

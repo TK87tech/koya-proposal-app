@@ -10,7 +10,7 @@ export const FIELD: Record<keyof Intake, string> = {
 };
 export const fieldName = (k: string) => FIELD[k as keyof Intake] ?? k;
 
-/** Only offered in simulated mode. Everything in it is made up. */
+/** Only offered in simulated mode or while tests are switched on (ALLOW_FAILURE_TESTS), never in normal use. Everything in it is made up. */
 export const EXAMPLE: Partial<Record<keyof Intake, string>> = {
   client_name: 'Ada Obi', client_email: 'ada.obi@example.com', company_name: 'Obi Foods', salesperson_name: 'Sam Lee',
   client_needs_summary: 'Staff copy about 120 orders a day from email into a spreadsheet. It takes three hours every day and mistakes reach the kitchen.',
