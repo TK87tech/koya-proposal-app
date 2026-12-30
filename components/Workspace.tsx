@@ -1,4 +1,5 @@
 'use client';
+import { ActionButton } from './ActionButton';
 import { Brand } from './Brand';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -19,7 +20,7 @@ export interface View {
   company: string; client: string; recipient: string; salesperson: string; call: string;
   asked: { scope: string; exclusions: string; services: string; needs: string; goals: string; material: string; materialName: string; budget: string };
   fee: Term; timeline: Term; sections: Sections; simulatedDraft: boolean; gaps: Gap[]; flags: Mark[]; ready: boolean;
-  deliveries: { version: number; status: 'sending' | 'sent' | 'failed' | 'uncertain'; detail: string; reference: string; recipient: string; at: string; document: boolean; linkOn: boolean; simulated: boolean }[];
+  deliveries: { version: number; status: 'sending' | 'sent' | 'failed' | 'uncertain'; detail: string; reference: string; recipient: string; at: string; document: boolean; linkOn: boolean; simulated: boolean; /** A test that contacted nobody. */ test: boolean }[];
   quotes: { section: string; quote: string }[]; draftLost: boolean;
   suggestions: { id: string; section: SectionKey; body: string; base_version: number }[];
   events: { type: string; ok: boolean; message: string; actor: string; version: number; at: string; code: string | null }[];
@@ -91,17 +92,20 @@ export function Workspace({ v }: { v: View }) {
   const picker = (options: readonly (readonly [string, string])[]) => v.failureTests && (
     <label className="test"><span>Simulate a failure (test)</span><select value={failure} onChange={(e) => setFailure(e.target.value)}><option value="">No, run normally</option>{options.map(([x, label]) => <option key={x} value={x}>{label}</option>)}</select>{!v.simulatedEmail && failure && <span>No real email is sent in this test.</span>}</label>);
   type Sent = View['deliveries'][number];
-  const answers = (d: Sent) => <div className="row"><button className="main" disabled={locked} onClick={() => run('resolve', { found: true }, undefined, d.version)}>I found it, it was sent</button><button disabled={locked} onClick={() => run('resolve', { found: false }, undefined, d.version)}>It is not there</button></div>;
+  // After a test nobody was contacted, so "it was sent" is not a possible answer.
+  const answers = (d: Sent) => d.test ? <div className="row"><button className="main" disabled={locked} onClick={() => run('resolve', { found: false }, undefined, d.version)}>Close the test</button></div> : <div className="row"><button className="main" disabled={locked} onClick={() => run('resolve', { found: true }, undefined, d.version)}>I found it, it was sent</button><button disabled={locked} onClick={() => run('resolve', { found: false }, undefined, d.version)}>It is not there</button></div>;
   const sentFolder = (d: Sent) => (v.simulatedEmail ? <Link href={`/outbox#${d.reference}`} target="_blank">simulated outbox</Link> : 'Sent folder');
-  const sendButton = (label: string) => <>{picker(SEND_TESTS)}<button className="main" disabled={locked} onClick={() => run('send', test)}>{busy === 'send' ? 'Sending' : `${label}${v.simulatedEmail ? ' (simulated)' : ''}`}</button></>;
+  const sendButton = (label: string, again = false) => <>{picker(SEND_TESTS)}<ActionButton label={label} busyLabel="Sending" busy={busy === 'send'} disabled={locked} failure={failure} again={again} simulated={v.simulatedEmail} onClick={() => run('send', test)} /></>;
 
   function next(): ReactNode {
     if (v.status === 'approved') {
       const by = approval && <p>Version {v.version} was approved by {approval.name}, {approval.at}.</p>;
-      if (unsettled.length && delivery?.status !== 'sent' && delivery?.status !== 'uncertain') return <><h2>Settle the earlier email first</h2>{by}<p>Version {v.version} can be sent after you answer the question above.</p></>;
+      if (unsettled.length && delivery?.status !== 'sent' && delivery?.status !== 'uncertain') return <><h2>Settle the earlier {unsettled.every((d) => d.test) ? 'test' : 'email'} first</h2>{by}<p>Version {v.version} can be sent after you answer the question above.</p></>;
       if (!delivery) return <><h2>Send it to the client</h2>{by}<p>It goes to <strong>{v.recipient}</strong> with a link and a PDF.</p>{sendButton('Send to client')}</>;
-      if (delivery.status === 'failed') return <><h2>The email was not sent</h2><p>{delivery.detail}</p><p>Nothing reached the client. You can send again to <strong>{delivery.recipient}</strong>.</p>{sendButton('Send again')}</>;
+      if (delivery.status === 'failed') return <><h2>The email was not sent</h2><p>{delivery.detail}</p><p>Nothing reached the client. You can send again to <strong>{delivery.recipient}</strong>.</p>{sendButton('Send again', true)}</>;
+      if (delivery.status === 'sending' && delivery.test) return <><h2>The test has no result yet</h2><p>{delivery.detail}</p><p>Reference <strong>{delivery.reference}</strong>. You can close the test 2 minutes after it started.</p><button disabled={loading} onClick={refresh}>Check again</button></>;
       if (delivery.status === 'sending') return <><h2>No result yet</h2>{delivery.detail && <p>{delivery.detail}</p>}<p>Reference <strong>{delivery.reference}</strong>. If there is no result 2 minutes after sending, the app will ask you to check the Sent folder.</p><button disabled={loading} onClick={refresh}>Check again</button></>;
+      if (delivery.status === 'uncertain' && delivery.test) return <><h2>Close this test</h2><p>{delivery.detail}</p><p>Reference <strong>{delivery.reference}</strong>. After you close it, you can send the proposal for real.</p>{answers(delivery)}</>;
       if (delivery.status === 'uncertain') return <><h2>Did this email leave?</h2><p>{delivery.detail}</p><p>Look for reference <strong>{delivery.reference}</strong> in the {sentFolder(delivery)}. The app will not send again until you answer.</p>{answers(delivery)}</>;
       return <><h2>Sent{delivery.simulated ? ' (simulated)' : ''}</h2>{by}<p>{delivery.simulated ? 'Saved in the simulated outbox for' : 'Accepted for'} <strong>{delivery.recipient}</strong>, {delivery.at}. Reference <strong>{delivery.reference}</strong>.</p><p className="muted">{delivery.simulated ? 'Nobody received this email.' : 'This proves the email left, not that the client read it.'}</p></>;
     }
@@ -111,7 +115,7 @@ export function Workspace({ v }: { v: View }) {
       return <><h2>Review version {v.version}</h2><p>Compare the draft with the original scope, exclusions and terms. The checks cannot understand meaning, so look for promises that nobody made. If you change the text yourself, another person must approve it.</p>
         {picker([['approval', 'The approval cannot be saved']])}
         {asking ? <div className="stack"><label className="field"><span>What should change?</span><textarea rows={3} maxLength={2000} value={note} onChange={(e) => setNote(e.target.value)} autoFocus /></label><div className="row"><button className="main" disabled={locked || !note.trim()} onClick={() => run('request-changes', { note }, () => { setAsking(false); setNote(''); })}>Send back</button><button onClick={() => setAsking(false)}>Cancel</button></div></div>
-          : <div className="row"><button className="main" disabled={locked} onClick={() => run('approve', test)}>{busy === 'approve' ? 'Approving' : `Approve version ${v.version}`}</button><button disabled={locked} onClick={() => setAsking(true)}>Request changes</button></div>}</>;
+          : <div className="row"><ActionButton label={`Approve version ${v.version}`} busyLabel="Approving" busy={busy === 'approve'} disabled={locked} failure={failure} simulated={false} real="approve for real" onClick={() => run('approve', test)} /><button disabled={locked} onClick={() => setAsking(true)}>Request changes</button></div>}</>;
     }
     const noDraft = v.gaps.filter((g) => g.level === 'write');
     if (!drafted) return <><h2>{noDraft.length ? 'Some answers are missing' : 'Write the first draft'}</h2><p>{noDraft.length ? 'The app does not guess. Answer the open questions, then write the draft.' : 'The writer never receives the price, timeline and budget fields. Your notes are sent, with exact private amounts removed where they can be recognised, so leave private details out.'}</p>
@@ -165,7 +169,7 @@ export function Workspace({ v }: { v: View }) {
 
       <div className="desk">
         <aside className="rail" aria-label="Next action and agreed answers">
-          {unsettled.map((d) => <div className="next card" key={d.reference}><h2>Did the earlier email leave?</h2><p>{d.detail || 'There is no result yet.'}</p>{d.status === 'uncertain' ? <><p>Version {d.version} went to <strong>{d.recipient}</strong>. Look for reference <strong>{d.reference}</strong> in the {sentFolder(d)}.</p>{answers(d)}</> : <><p>Reference <strong>{d.reference}</strong>. If there is no result 2 minutes after sending, the app will ask you to check the Sent folder.</p><button disabled={loading} onClick={refresh}>Check again</button></>}</div>)}
+          {unsettled.map((d) => <div className="next card" key={d.reference}><h2>{d.test ? 'Close the earlier test' : 'Did the earlier email leave?'}</h2><p>{d.detail || 'There is no result yet.'}</p>{d.status === 'uncertain' && d.test ? <><p>Version {d.version}, reference <strong>{d.reference}</strong>.</p>{answers(d)}</> : d.status === 'uncertain' ? <><p>Version {d.version} went to <strong>{d.recipient}</strong>. Look for reference <strong>{d.reference}</strong> in the {sentFolder(d)}.</p>{answers(d)}</> : <><p>Reference <strong>{d.reference}</strong>. If there is no result 2 minutes after sending, the app will ask you to check the Sent folder.</p><button disabled={loading} onClick={refresh}>Check again</button></>}</div>)}
           <div className="next card">{next()}{unsaved && <p className="warntext">You have unsaved text. Save it or discard it first.</p>}</div>
           <details className="card" open><summary><h2>Agreed on the call</h2></summary>
           <p className="muted small">As typed by the salesperson. Compare it with the draft.</p>

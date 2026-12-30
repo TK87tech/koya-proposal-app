@@ -209,11 +209,14 @@ const clientTexts = (i: Intake, s: Sections): [string, string, string][] => [['g
 export function checkProposal(rawIntake: Intake, rawSections: Sections, questions: string[] = [], more: { about?: Record<string, string>; quotes?: { quote: string; verified: boolean }[] } = {}): Flag[] {
   const i = plainAll(rawIntake), s = plainAll(rawSections);
   const out: Flag[] = [];
-  const typed = [i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.timeline_notes, i.pricing_notes, i.supporting_material].join('\n');
-  const typedLow = norm(typed).toLowerCase();
+  // The salesperson's own answers. The supporting material may come from anyone, so a fact that is only there needs a person.
+  const own = [i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.timeline_notes, i.pricing_notes].join('\n');
+  const typed = `${own}\n${i.supporting_material}`;
+  const typedLow = norm(typed).toLowerCase(), ownLow = norm(own).toLowerCase();
+  const onlyMaterial = (what: string) => `The only source for "${what}" is the supporting material, not the salesperson's own answers. Is it true, and was it agreed?`;
   // A note is never used as proof of itself.
   const typedWithoutNotes = norm([i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.supporting_material].join('\n')).toLowerCase();
-  const typedNumbers = numbersIn([typed, i.company_name, i.client_name, i.date_of_call].join('\n'));
+  const ownNumbers = numbersIn([own, i.company_name, i.client_name, i.date_of_call].join('\n')), materialNumbers = numbersIn(i.supporting_material);
   const typedNames = [typed, i.company_name, i.client_name, i.salesperson_name, i.supporting_name].join('\n').toLowerCase();
   /** "1,200 products" or "10k emails", with no currency and typed in exactly these words, is a count and not a price. */
   const isTypedCount = (line: string, m: string, source: string) => {
@@ -222,10 +225,13 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
     return !!next && !/^(?:with|plus|only|total|over|from|each|paid|upfront|dollars?|pounds?|euros?|naira|baht)$/.test(next) && source.includes(`${m.toLowerCase()} ${next}`);
   };
   const typedMoney = moneyIn(typed).map(asMoney);
-  const typedDur = durations(typed);
-  const typedFreq = [...typed.matchAll(FREQ)].map((m) => perWord((m[1] ?? m[2]).toLowerCase()));
-  const typedPct = [...typed.matchAll(PCT)].map((m) => toNumber(m[1]));
-  const typedDates = (typed.match(DATE) ?? []).map((d) => norm(d).toLowerCase());
+  const typedDur = durations(typed), ownDur = durations(own);
+  const freqIn = (t: string) => [...t.matchAll(FREQ)].map((m) => perWord((m[1] ?? m[2]).toLowerCase()));
+  const typedFreq = freqIn(typed), ownFreq = freqIn(own);
+  const pctIn = (t: string) => [...t.matchAll(PCT)].map((m) => toNumber(m[1]));
+  const typedPct = pctIn(typed), ownPct = pctIn(own);
+  const datesIn = (t: string) => (t.match(DATE) ?? []).map((d) => norm(d).toLowerCase());
+  const typedDates = datesIn(typed), ownDates = datesIn(own);
   const budget = budgetAmounts(i.private_budget).filter((v) => v >= 100);
   // An older proposal may still hold amounts from before "Not agreed yet" was chosen. They are not terms.
   const fees = (i.pricing_status === 'agreed' ? [i.fee_min, i.fee_max] : []).filter((v): v is number => !!v);
@@ -255,6 +261,24 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
     { key: 'timeline', title: 'Timeline note', text: i.timeline_notes, note: true },
     { key: 'pricing', title: 'Pricing note', text: i.pricing_notes, note: true },
   ];
+
+  // A whole sentence from the supporting material may be an instruction or a private remark, so a person decides if the client may read it.
+  const simple = (t: string) => ` ${t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim()} `;
+  const source = uniq([...pieces(rawIntake.supporting_material), ...(more.quotes ?? []).filter((x) => x.verified).map((x) => x.quote)]).filter((l) => simple(l).trim().length >= 12 && simple(l).trim().includes(' '));
+  /** The copied parts of a section. A quote and a sentence often overlap, so only the longest text counts. */
+  const copiedIn = Object.fromEntries(SECTIONS.map((k) => {
+    const text = simple(rawSections[k] ?? ''), found = source.filter((l) => text.includes(simple(l)));
+    return [k, found.filter((l, n) => !found.some((x, m) => m !== n && simple(x).includes(simple(l)) && (simple(x) !== simple(l) || m < n))).map((l) => ({ text: l, inside: [] as string[] }))];
+  }));
+  /** True if the copied text already asks about this number. If the sentence says more than the copied part, the question is then about the whole sentence. */
+  const askedAsCopy = (k: string, line: string, m: string) => {
+    const all = copiedIn[k] ?? [], l = simple(line);
+    if (all.some((c) => simple(c.text).includes(l))) return true;
+    const part = all.filter((c) => l.includes(simple(c.text)) && simple(c.text).includes(simple(m)));
+    if (!part.length || part.reduce((t, c) => t.replaceAll(simple(c.text), ' | '), l).includes(simple(m))) return false;
+    for (const c of part) if (!c.inside.includes(line)) c.inside.push(line);
+    return true;
+  };
 
   for (const a of areas) {
     if (!a.note && !a.text.trim()) { out.push(flag(a.key, 'empty', 'block', `${a.title} is empty.`, '')); continue; }
@@ -306,7 +330,10 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
       for (const d of a.note ? [] : loose) {
         if (agreed && same(d, agreed)) continue;
         const known = typedLow.includes(d.text.toLowerCase());
-        if (known && d.unit === 'hour' && !OUR_DELIVERY.test(line)) continue;
+        if (known && d.unit === 'hour' && !OUR_DELIVERY.test(line)) {
+          if (!ownLow.includes(d.text.toLowerCase()) && !askedAsCopy(a.key, line, d.text)) out.push(flag(a.key, 'duration', 'confirm', onlyMaterial(d.text), line, d.text));
+          continue;
+        }
         out.push(flag(a.key, 'duration', OUR_WORK.test(line) && !known ? 'block' : 'confirm', `"${d.text}" is not the confirmed delivery period (${timelineTerm(i).value}). Is it about the client's work, or about our delivery?`, line, d.text));
       }
       for (const d of a.note ? [] : durations(line)) {
@@ -316,28 +343,41 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
         if (agreed && nearlySame(d, agreed)) { out.push(flag(a.key, 'duration', 'confirm', `"${d.text}" may differ from ${timelineTerm(i).value} if there are holidays. Is it right?`, line, d.text)); continue; }
         const known = typedDur.some((x) => same(x, d));
         // Typed minutes and hours describe the client's work or a session, unless the sentence is about our delivery.
-        if (known && /^(?:minute|hour)$/.test(d.unit) && !OUR_DELIVERY.test(line)) continue;
+        if (known && /^(?:minute|hour)$/.test(d.unit) && !OUR_DELIVERY.test(line)) {
+          if (!ownDur.some((x) => same(x, d)) && !askedAsCopy(a.key, line, d.text)) out.push(flag(a.key, 'duration', 'confirm', onlyMaterial(d.text), line, d.text));
+          continue;
+        }
         if (known) out.push(flag(a.key, 'duration', 'confirm', `"${d.text}" comes from the inputs, but it is not the agreed delivery period (${timelineTerm(i).value}). Is it used correctly?`, line, d.text));
         else out.push(flag(a.key, 'duration', 'block', `"${d.text}" does not match the confirmed delivery period (${timelineTerm(i).value}) or anything the salesperson entered.`, line, d.text));
       }
       if (!a.note) for (const m of line.matchAll(FREQ)) {
         const u = perWord((m[1] ?? m[2]).toLowerCase());
-        if (!typedFreq.includes(u)) out.push(flag(a.key, 'frequency', 'confirm', `"${m[0]}" was not in the inputs. Is it true?`, line, m[0].toLowerCase()));
+        if (!ownFreq.includes(u)) out.push(flag(a.key, 'frequency', 'confirm', typedFreq.includes(u) ? onlyMaterial(m[0]) : `"${m[0]}" was not in the inputs. Is it true?`, line, m[0].toLowerCase()));
       }
-      if (!a.note) for (const m of line.matchAll(PCT)) if (!typedPct.includes(toNumber(m[1]))) out.push(flag(a.key, 'percentage', 'block', `"${m[0]}" does not appear in anything the salesperson entered.`, line, m[0]));
+      // A percentage can be a fact or a promise, and code cannot tell which, so a person always decides. A note is confirmed as a whole.
+      if (!a.note) for (const m of line.matchAll(PCT)) {
+        const v = toNumber(m[1]), known = typedPct.includes(v);
+        out.push(flag(a.key, 'percentage', known ? 'confirm' : 'block', !known ? `"${m[0]}" does not appear in anything the salesperson entered.` : ownPct.includes(v) ? `"${m[0]}" is in the answers. Does this sentence say what was agreed, and not more?` : onlyMaterial(m[0]), line, m[0]));
+      }
       if (a.key === 'pricing' && /%|\bpercent\b|\b(?:VAT|tax(?:es)?|excludes?|excluding|not included|extra)\b/i.test(line)) out.push(flag(a.key, 'payment_note', 'confirm', `The note adds a condition to the price (${feeTerm(i).value}). Was that agreed?`, line));
       if (a.note) {
         for (const d of line.match(DATE) ?? []) out.push(flag(a.key, 'date', 'confirm', `The note gives a date (${norm(d)}). Does it fit the agreed delivery period (${timelineTerm(i).value})?`, line, norm(d)));
         for (const m of line.match(DEADLINE) ?? []) if (!line.match(DATE)) out.push(flag(a.key, 'deadline', 'confirm', `The note says "${norm(m)}". Does it fit the agreed delivery period (${timelineTerm(i).value})?`, line, m));
       }
-      if (!a.note) for (const d of line.match(DATE) ?? []) if (!typedDates.includes(norm(d).toLowerCase()) && !(isCallDate(norm(d), i.date_of_call) && THE_CALL.test(line) && !OUR_DELIVERY.test(line))) out.push(flag(a.key, 'date', 'block', `The date "${norm(d)}" does not appear in the notes the salesperson entered.`, line, norm(d)));
+      if (!a.note) for (const d of (line.match(DATE) ?? []).map(norm)) {
+        if (ownDates.includes(d.toLowerCase()) || (isCallDate(d, i.date_of_call) && THE_CALL.test(line) && !OUR_DELIVERY.test(line))) continue;
+        const known = typedDates.includes(d.toLowerCase());
+        out.push(flag(a.key, 'date', known ? 'confirm' : 'block', known ? onlyMaterial(d) : `The date "${d}" does not appear in the notes the salesperson entered.`, line, d));
+      }
       if (!a.note) {
-        for (const m of line.match(DEADLINE) ?? []) if (!line.match(DATE) && !typedLow.includes(norm(m).toLowerCase())) out.push(flag(a.key, 'deadline', 'confirm', `"${norm(m)}" was not in the inputs. Was this time agreed?`, line, m));
+        for (const m of line.match(DEADLINE) ?? []) if (!line.match(DATE) && !ownLow.includes(norm(m).toLowerCase())) out.push(flag(a.key, 'deadline', 'confirm', typedLow.includes(norm(m).toLowerCase()) ? onlyMaterial(norm(m)) : `"${norm(m)}" was not in the inputs. Was this time agreed?`, line, m));
         // Any other number written in digits, or ten and above in words, that nobody typed.
         const rest = [DURATION, PCT, DATE, MONEY].reduce((t, re) => t.replace(re, ' '), line.replace(/^\d+[.)]\s*/, ''));
         for (const m of (rest.match(PLAIN) ?? []).map(norm)) {
           const v = toNumber(m);
-          if ((/\d/.test(m) || v >= 10) && !typedNumbers.includes(v) && !amounts.includes(m)) out.push(flag(a.key, 'number', 'confirm', `The number "${m}" was not in the inputs. Is it true?`, line, m));
+          if (!(/\d/.test(m) || v >= 10) || ownNumbers.includes(v) || amounts.includes(m)) continue;
+          const known = materialNumbers.includes(v);
+          if (!known || !askedAsCopy(a.key, line, m)) out.push(flag(a.key, 'number', 'confirm', known ? onlyMaterial(m) : `The number "${m}" was not in the inputs. Is it true?`, line, m));
         }
         const long = line.match(/\b[A-Za-z]{4,}\b/g) ?? [];
         if (long.filter((w) => /^[A-Z]/.test(w)).length * 2 < long.length)
@@ -357,15 +397,7 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
 
   for (const [section, where, text] of leftOut(rawIntake, rawSections)) out.push(flag(section, 'left_out', 'block', `A private detail was removed from ${where}, and the mark "${LEFT_OUT}" stands in its place. Write this part again without the mark and without the private detail.`, sentences(plainWidth(text)).filter(isLeftOut).join(' ')));
 
-  // A whole sentence from the supporting material may be an instruction or a private remark, so a person decides if the client may read it.
-  const simple = (t: string) => ` ${t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim()} `;
-  const source = uniq([...pieces(rawIntake.supporting_material), ...(more.quotes ?? []).filter((x) => x.verified).map((x) => x.quote)]).filter((l) => simple(l).trim().length >= 12 && simple(l).trim().includes(' '));
-  for (const k of SECTIONS) {
-    const text = simple(rawSections[k] ?? '');
-    const found = source.filter((l) => text.includes(simple(l)));
-    // A quote and a sentence often overlap. Only the longest text is shown.
-    for (const [n, l] of found.entries()) if (!found.some((x, m) => m !== n && simple(x).includes(simple(l)) && (simple(x) !== simple(l) || m < n))) out.push(flag(k, 'copied', 'confirm', 'This sentence is copied word for word from the supporting material. May the client read it?', l));
-  }
+  for (const k of SECTIONS) for (const c of copiedIn[k]) out.push(flag(k, 'copied', 'confirm', 'This sentence is copied word for word from the supporting material. May the client read it?', c.inside.join(' ') || c.text));
 
   // Notes are printed for the client. Code cannot understand every wording, so a person always compares them with the terms.
   const terms = `${feeTerm(i).label}: ${feeTerm(i).value}. ${timelineTerm(i).label}: ${timelineTerm(i).value}.`;

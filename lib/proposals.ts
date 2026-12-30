@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto';
 import type { PoolClient } from 'pg';
-import { answerPrints, ANSWERS, currentQuotes, materialHash, questionsAbout, reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type AnswerPrints, type Call, type LogCall, type Model, type Origin, type Quote } from './ai';
+import { answerPrints, ANSWERS, currentQuotes, materialHash, NAMES, questionsAbout, reviewQuestions, rewriteSection, stopIfMissing, workPrints, writeDraft, type AnswerPrints, type Call, type LogCall, type Model, type Origin, type Quote } from './ai';
 import { loadUser, mustBeApprover, type User } from './auth';
 import { checkProposal, flag, leftOut, type Flag } from './checks';
 import { pool, q, tx, type Q } from './db';
@@ -86,7 +86,8 @@ async function writtenFrom(id: string, v: Version, c?: Q): Promise<Partial<Recor
   const out: Partial<Record<AiSectionKey, From>> = {}, missing: AiSectionKey[] = [];
   for (const k of AI_SECTIONS) {
     const material = v.ai.written_from?.[k], answers = v.ai.answers_from?.[k];
-    if (material && answers) out[k] = { material, answers }; else if (v.sections[k].trim()) missing.push(k);
+    if (material && answers) out[k] = { material, answers };
+    if ((!material || !answers || NAMES.some((n) => !answers[n])) && v.sections[k].trim()) missing.push(k);
   }
   if (!missing.length) return out;
   const [all, used] = await Promise.all([
@@ -102,7 +103,7 @@ async function writtenFrom(id: string, v: Version, c?: Q): Promise<Partial<Recor
       else if (x.change.startsWith('AI draft') || (x.change.startsWith('AI rewrite') && x.change.endsWith(`: ${SECTION_TITLES[k]}`)) || (!before.trim() && x.sections[k].trim())) source = x.intake;
       before = x.sections[k];
     }
-    if (source) out[k] = { material: v.ai.written_from?.[k] ?? materialHash(source), answers: v.ai.answers_from?.[k] ?? answerPrints(source) };
+    if (source) out[k] = { material: v.ai.written_from?.[k] ?? materialHash(source), answers: { ...answerPrints(source), ...v.ai.answers_from?.[k] } };
   }
   return out;
 }
@@ -113,7 +114,7 @@ function sourceChanged(v: Version, from: Partial<Record<AiSectionKey, From>>): F
   const old = AI_SECTIONS.filter((k) => {
     const f = from[k];
     if (!f || !v.sections[k].trim()) return false;
-    const fields = [...ANSWERS.filter((a) => f.answers[a] !== answers[a]), ...(f.material !== material ? ['supporting_material'] : [])];
+    const fields = [...ANSWERS.filter((a) => f.answers[a] && f.answers[a] !== answers[a]), ...(f.material !== material ? ['supporting_material'] : [])];
     fields.forEach((x) => what.add(x));
     return fields.length > 0;
   });
@@ -122,7 +123,9 @@ function sourceChanged(v: Version, from: Partial<Record<AiSectionKey, From>>): F
   // The message and the id for changed material alone stay as they were, so earlier confirmations still count.
   if (what.size === 1 && what.has('supporting_material')) return [flag('general', 'material_changed', 'confirm', `The supporting material changed after this text was written. ${where}`, '', material + text)];
   const now = [...ANSWERS, 'supporting_material'].filter((x) => what.has(x));
-  return [flag('general', 'answers_changed', 'confirm', `These answers changed after this text was written: ${now.map(fieldName).join(', ')}. ${where}`, '', JSON.stringify([answers, material]) + text)];
+  // The names are only part of the id when one of them changed, for the same reason.
+  const key = NAMES.some((n) => what.has(n)) ? answers : workPrints(v.intake);
+  return [flag('general', 'answers_changed', 'confirm', `These answers changed after this text was written: ${now.map(fieldName).join(', ')}. ${where}`, '', JSON.stringify([key, material]) + text)];
 }
 
 export interface Review { gaps: Gap[]; flags: (Flag & { confirmed_by: string | null })[]; ready: boolean }
@@ -262,7 +265,7 @@ export async function decideSuggestion(userId: string, id: string, base: number,
     if (!use) { await event(c, id, base, u.name, 'suggestion', `Suggestion dismissed: ${SECTION_TITLES[s.section]}`); return { version: base }; }
     // A suggestion from before this was noted was written from the answers of the version it started from.
     const written = (await getVersion(id, s.base_version, c)).intake;
-    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used], written_from: { ...now.ai.written_from, [s.section]: s.ai.written_from?.[s.section] ?? materialHash(written) }, answers_from: { ...now.ai.answers_from, [s.section]: s.ai.answers_from?.[s.section] ?? answerPrints(written) }, asked_about: { ...now.ai.asked_about, ...s.ai.asked_about } };
+    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used], written_from: { ...now.ai.written_from, [s.section]: s.ai.written_from?.[s.section] ?? materialHash(written) }, answers_from: { ...now.ai.answers_from, [s.section]: { ...answerPrints(written), ...s.ai.answers_from?.[s.section] } }, asked_about: { ...now.ai.asked_about, ...s.ai.asked_about } };
     return { version: await addVersion(c, p, u, now.intake, { ...now.sections, [s.section]: s.body }, ai, `Used a suggestion: ${SECTION_TITLES[s.section]}`) };
   });
 }
@@ -346,11 +349,13 @@ export interface SendResult { status: 'sent'; reference: string; already: boolea
 
 /** After 2 minutes without a result, we do not know if the email left. */
 async function markStale(c: Q, proposalId: string) {
-  const stale = await q<{ id: string; version: number }>("update deliveries set status = 'uncertain', detail = concat_ws(' ', nullif(detail, ''), 'No result was recorded within 2 minutes.'), updated_at = now() where proposal_id = $1 and status = 'sending' and updated_at < now() - interval '2 minutes' returning id, version", [proposalId], c);
-  for (const d of stale) await event(c, proposalId, d.version, 'system', 'send_uncertain', 'No result was recorded within 2 minutes. Check the Sent folder before trying again.', false);
+  const stale = await q<{ id: string; version: number; detail: string }>("update deliveries set status = 'uncertain', detail = concat_ws(' ', nullif(detail, ''), 'No result was recorded within 2 minutes.'), updated_at = now() where proposal_id = $1 and status = 'sending' and updated_at < now() - interval '2 minutes' returning id, version, detail", [proposalId], c);
+  for (const d of stale) await event(c, proposalId, d.version, 'system', 'send_uncertain', isTest(d.detail) ? `No result was recorded within 2 minutes. ${TEST_NOTE} Close it to continue.` : 'No result was recorded within 2 minutes. Check the Sent folder before trying again.', false);
 }
-const isTest = (detail: string) => detail.includes(TEST_NOTE);
-const uncertain = (reference: string, detail = '') => new AppError(409, isTest(detail) ? `${TEST_NOTE} The app now asks as it would for a real email. Answer "It is not there" for reference ${reference}.` : `We do not know if the email left. Look for reference ${reference} in the Sent folder, then record what you found. Do not send it again before that.`, 'send_uncertain', { reference });
+/** The delivery holds a test that contacted nobody. */
+export const isTest = (detail: string) => detail.includes(TEST_NOTE);
+const testOpen = (reference: string) => new AppError(409, `${TEST_NOTE} Close the test with reference ${reference} before you send for real.`, 'test_open', { reference });
+const uncertain = (reference: string, detail = '') => isTest(detail) ? testOpen(reference) : new AppError(409, `We do not know if the email left. Look for reference ${reference} in the Sent folder, then record what you found. Do not send it again before that.`, 'send_uncertain', { reference });
 
 type Claim = { done: SendResult } | { problem: AppError } | { d: Delivery; attempt: number; v: Version; ref: string; actor: string };
 async function claim(userId: string, id: string, base: number, { drill = false, note = '' }: SendTools): Promise<Claim> {
@@ -364,15 +369,16 @@ async function claim(userId: string, id: string, base: number, { drill = false, 
     if (d?.status === 'uncertain') return { problem: uncertain(d.reference, d.detail) };
     // An older email may still have left. Sending the new version now could give the client two different proposals.
     const [older] = await q<{ reference: string; detail: string }>("select reference, detail from deliveries where proposal_id = $1 and version <> $2 and status in ('sending', 'uncertain') order by version limit 1", [id, base], c);
-    if (older) return { problem: new AppError(409, isTest(older.detail) ? `${TEST_NOTE} Answer "It is not there" for the earlier reference ${older.reference} first. This version was not sent.` : `We do not know yet if an earlier email left. Look for reference ${older.reference} in the Sent folder and record what you found. This version was not sent.`, 'earlier_unresolved', { reference: older.reference }) };
+    if (older) return { problem: isTest(older.detail) ? testOpen(older.reference) : new AppError(409, `We do not know yet if an earlier email left. Look for reference ${older.reference} in the Sent folder and record what you found. This version was not sent.`, 'earlier_unresolved', { reference: older.reference }) };
     const approval = await mustBeApproved(c, p, v);
     // Approved before this was checked. The mark must never reach the client.
     if (leftOut(v.intake, v.sections).length) return { problem: new AppError(422, 'A private detail was removed from this proposal, and the mark "[left out]" is still in the text. It was not sent.', 'left_out') };
     if (!drill && process.env.EMAIL_MODE === 'gmail' && isMadeUp(v.intake.client_email)) return { problem: new AppError(422, "This is a made-up address. Change the client's email first.", 'made_up_address') };
     await countToday(c, 'send_started', 'DAILY_EMAIL_LIMIT', 20, 'emails');
-    if (d) [d] = await q<Delivery>(`update deliveries set status = 'sending', detail = $2, link_active = true, updated_at = now() where id = $1 returning ${DELIVERY}`, [d.id, note], c);
-    else [d] = await q<Delivery>(`insert into deliveries (proposal_id, version, approval_id, recipient, reference, public_token, link_active, status, detail) values ($1, $2, $3, $4, $5, $6, true, 'sending', $7) returning ${DELIVERY}`,
+    if (d) [d] = await q<Delivery>(`update deliveries set status = 'sending', detail = $2, link_active = link_active or $2 = '', updated_at = now() where id = $1 returning ${DELIVERY}`, [d.id, note], c);
+    else [d] = await q<Delivery>(`insert into deliveries (proposal_id, version, approval_id, recipient, reference, public_token, link_active, status, detail) values ($1, $2, $3, $4, $5, $6, $7 = '', 'sending', $7) returning ${DELIVERY}`,
       [id, base, approval, v.intake.client_email, `${p.ref}-V${base}`, randomBytes(24).toString('base64url'), note], c);
+    // A test that contacts nobody leaves the client link as it was.
     const [{ attempt }] = await q<{ attempt: number }>('insert into delivery_attempts (delivery_id, attempt) select $1, coalesce(max(attempt), 0) + 1 from delivery_attempts where delivery_id = $1 returning attempt', [d.id], c);
     await event(c, id, base, u.name, 'send_started', `${note && 'Test, nothing is really sent. '}Sending to ${d.recipient}, reference ${d.reference}, attempt ${attempt}`);
     return { d, attempt, v, ref: p.ref, actor: u.name };
@@ -386,9 +392,9 @@ async function record(d: Delivery, attempt: number, actor: string, status: 'sent
     await lock(c, d.proposal_id);
     await q('update delivery_attempts set outcome = $3, detail = $4, finished_at = now() where delivery_id = $1 and attempt = $2', [d.id, attempt, status, detail], c);
     // A known success always counts. Any other late result must not overwrite a newer attempt or a person's answer.
-    await q(`update deliveries set status = $2, detail = $3, provider_id = coalesce($4, provider_id), updated_at = now(), link_active = case when $2 = 'failed' then ${LINK_IF_COPIED} else true end
-      where id = $1 and ($2 = 'sent' or (status = 'sending' and $5 = (select max(attempt) from delivery_attempts where delivery_id = $1)))`, [d.id, status, detail, providerId, attempt], c);
-    const say = { sent: `Email accepted for ${d.recipient}, reference ${d.reference}`, failed: `Not sent: ${detail}`, uncertain: `We do not know if the email left: ${detail}` }[status];
+    await q(`update deliveries set status = $2, detail = $3, provider_id = coalesce($4, provider_id), updated_at = now(), link_active = case when $2 = 'failed' then ${LINK_IF_COPIED} when $6 then link_active else true end
+      where id = $1 and ($2 = 'sent' or (status = 'sending' and $5 = (select max(attempt) from delivery_attempts where delivery_id = $1)))`, [d.id, status, detail, providerId, attempt, isTest(detail)], c);
+    const say = { sent: `Email accepted for ${d.recipient}, reference ${d.reference}`, failed: `Not sent: ${detail}`, uncertain: isTest(detail) ? `Test result: ${detail}` : `We do not know if the email left: ${detail}` }[status];
     await event(c, d.proposal_id, d.version, actor, `send_${status}`, say, status === 'sent', { attempt, provider_id: providerId });
   });
 }
@@ -418,7 +424,7 @@ export async function sendProposal(userId: string, id: string, base: number, too
   let sentId: string;
   let timer: NodeJS.Timeout | undefined;
   try {
-    const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error('no answer in time')), tools.timeoutMs ?? 60000); });
+    const late = new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error('No answer in time')), tools.timeoutMs ?? 60000); });
     const r = await Promise.race([send({
       reference: d.reference, to: d.recipient, pdf, pdfSha256: sha, ...proposalEmail(forClient(ref, v), link, d.reference),
     }), late]);
@@ -426,13 +432,13 @@ export async function sendProposal(userId: string, id: string, base: number, too
   } catch (e) {
     const refused = e instanceof SendRefused;
     await record(d, attempt, actor, refused ? 'failed' : 'uncertain', [note, (e as Error).message].filter(Boolean).join(' ')).catch(() => {});
-    if (refused) throw new AppError(502, `The email was refused and not sent: ${(e as Error).message}. You can try again.`, 'send_failed', { reference: d.reference });
+    if (refused) throw new AppError(502, `The email was refused and not sent. ${(e as Error).message}. You can try again.`, 'send_failed', { reference: d.reference });
     throw uncertain(d.reference, note);
   } finally { clearTimeout(timer); }
 
   try { tools.beforeRecord?.(); await record(d, attempt, actor, 'sent', '', sentId); } catch (e) {
     console.error(JSON.stringify({ at: 'record_sent', reference: d.reference, message: (e as Error).message }));
-    throw new AppError(500, note ? `${TEST_NOTE} In a real case the result could not be saved at this point. Reference ${d.reference}.` : `The email went out, but this could not be saved. Do not send it again. Reference ${d.reference}.`, 'sent_not_logged', { reference: d.reference });
+    throw new AppError(500, note ? `${TEST_NOTE} In a real case the result could not be saved at this point. Reference ${d.reference}.` : `The email went out, but this could not be saved. Do not send it again. Reference ${d.reference}.`, note ? 'test_open' : 'sent_not_logged', { reference: d.reference });
   }
   return { status: 'sent', reference: d.reference, already: false };
 }
@@ -443,7 +449,9 @@ export async function resolveDelivery(userId: string, id: string, version: numbe
     const u = await loadUser(userId, c);
     await lock(c, id);
     await markStale(c, id);
-    const detail = found ? `${u.name} found it in the Sent folder. This proves it left, not that it was received.` : `${u.name} did not find it in the Sent folder.`;
+    const [now] = await q<{ detail: string }>("select detail from deliveries where proposal_id = $1 and version = $2 and status = 'uncertain'", [id, version], c), test = !!now && isTest(now.detail);
+    if (test && found) throw new AppError(409, `${TEST_NOTE} It cannot be marked as sent. Close the test instead.`, 'only_a_test');
+    const detail = test ? `${u.name} closed the test. ${TEST_NOTE}` : found ? `${u.name} found it in the Sent folder. This proves it left, not that it was received.` : `${u.name} did not find it in the Sent folder.`;
     const [d] = await q<{ id: string }>(`update deliveries set status = $3, detail = $4, updated_at = now(), link_active = case when $3 = 'failed' then ${LINK_IF_COPIED} else true end where proposal_id = $1 and version = $2 and status = 'uncertain' returning id`, [id, version, found ? 'sent' : 'failed', detail], c);
     if (!d) throw new AppError(409, 'There is no uncertain email to resolve for this version.', 'nothing_to_resolve');
     await event(c, id, version, u.name, 'send_resolved', detail);

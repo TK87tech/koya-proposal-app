@@ -3,10 +3,12 @@ import type { Failed } from './post';
 
 /** What to do next, for each kind of failure. */
 const NEXT: Record<string, string> = {
-  pdf_failed: 'Press Send again. If it fails twice, open "Preview PDF" to see if the document itself is the problem.',
-  send_failed: 'Check the client\'s email address, then press Send again. If you change the address, the new version needs a new approval.',
+  pdf_failed: 'Send it again. If it fails twice, open "Preview PDF" to see if the document itself is the problem.',
+  send_failed: 'Check the client\'s email address, then send it again. If you change the address, the new version needs a new approval.',
   send_uncertain: 'Look for the reference in the Sent folder, then record what you found. The app will not send it again before that.',
   earlier_unresolved: 'Answer the question about the earlier email on this page. Then you can send this version.',
+  test_open: 'Press "Close the test" on this page. If the button is not there yet, wait 2 minutes and reload the page.',
+  only_a_test: 'Press "Close the test". Then you can send for real.',
   old_version: 'Share the current version instead.',
   sent_not_logged: 'Do not send it again. Wait 2 minutes and reload this page. The app will then ask you to check the Sent folder and record the result.',
   made_up_address: 'Press "Edit the answers" and change the client\'s email. The new version needs a new approval.',

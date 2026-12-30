@@ -49,8 +49,11 @@ export const SectionSchema = z.strictObject({ text, ...extras });
 export interface Quote { section: AiSectionKey; quote: string; verified: boolean }
 /** Which material each section was written from, as a fingerprint. */
 export type WrittenFrom = Partial<Record<AiSectionKey, string>>;
-/** The answers the text is written from. The recipient, the names, the price and the timeline are not here, because the writer's text does not depend on them. */
-export const ANSWERS = ['client_needs_summary', 'project_scope', 'exclusions', 'goals_and_objectives', 'recommended_services'] as const;
+/** The names in the text. Drafts from before these were noted have no fingerprints of them. */
+export const NAMES = ['client_name', 'company_name', 'salesperson_name'] as const;
+const WORK = ['client_needs_summary', 'project_scope', 'exclusions', 'goals_and_objectives', 'recommended_services'] as const;
+/** The answers the text is written from. The recipient, the price and the timeline are not here, because the writer never receives them. */
+export const ANSWERS = [...NAMES, ...WORK] as const;
 export type AnswerPrints = Partial<Record<(typeof ANSWERS)[number], string>>;
 /** What each section was written from, and what each question was asked about. All of it is stored as fingerprints. */
 export interface Origin { written_from?: WrittenFrom; answers_from?: Partial<Record<AiSectionKey, AnswerPrints>>; asked_about?: Record<string, string> }
@@ -63,9 +66,12 @@ const plain = (s: string) => s.normalize('NFKC').replace(/[“”]/g, '"').repla
 const isInMaterial = (quote: string, material: string) => plain(quote).length >= 12 && plain(material).includes(plain(quote));
 const print = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 export const materialHash = (i: Intake) => print(plain(i.supporting_material));
-export const answerPrints = (i: Intake): AnswerPrints => Object.fromEntries(ANSWERS.map((k) => [k, print(plain(i[k] ?? ''))]));
+/** Without the names. Settled questions and earlier confirmations are tied to these. */
+export const workPrints = (i: Intake): AnswerPrints => Object.fromEntries(WORK.map((k) => [k, print(plain(i[k] ?? ''))]));
+/** In a name, capital letters matter too. */
+export const answerPrints = (i: Intake): AnswerPrints => ({ ...Object.fromEntries(NAMES.map((k) => [k, print((i[k] ?? '').normalize('NFKC').replace(/\s+/g, ' ').trim())])), ...workPrints(i) });
 const origin = (i: Intake, sections: readonly AiSectionKey[], questions: string[]): Origin => {
-  const answers = answerPrints(i), about = print(JSON.stringify([answers, materialHash(i)]));
+  const answers = answerPrints(i), about = print(JSON.stringify([workPrints(i), materialHash(i)]));
   return { written_from: Object.fromEntries(sections.map((k) => [k, materialHash(i)])), answers_from: Object.fromEntries(sections.map((k) => [k, answers])), asked_about: Object.fromEntries(questions.map((x) => [x, about])) };
 };
 const checkQuotes = (used: Omit<Quote, 'verified'>[], i: Intake): Quote[] => used.map((m) => ({ ...m, verified: isInMaterial(m.quote, i.supporting_material) }));

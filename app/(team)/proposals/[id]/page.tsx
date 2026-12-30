@@ -3,7 +3,7 @@ import { notFound } from 'next/navigation';
 import { Workspace, type View } from '@/components/Workspace';
 import { AppError } from '@/lib/errors';
 import { failureTestsOn } from '@/lib/failures';
-import { getProposal } from '@/lib/proposals';
+import { getProposal, isTest } from '@/lib/proposals';
 import { pageUser, simulatedEmail, simulatedWriter } from '@/lib/session';
 import { feeTerm, timelineTerm } from '@/lib/terms';
 import { showDate } from '@/lib/text';
@@ -14,7 +14,7 @@ export default async function Page({ params, searchParams }: { params: Promise<{
   const p = await getProposal(id).catch((e) => { if (e instanceof AppError && e.status === 404) notFound(); throw e; });
   const i = p.current.intake;
   // The client's secret link is not part of the page. It is only given out, and logged, by "Copy link".
-  const deliveries = p.deliveries.map((d) => ({ version: d.version, status: d.status, detail: d.detail, reference: d.reference, recipient: d.recipient, at: showDate(d.updated_at, true), document: !!d.pdf_sha256, linkOn: d.link_active, simulated: d.simulated }));
+  const deliveries = p.deliveries.map((d) => ({ version: d.version, status: d.status, detail: d.detail, reference: d.reference, recipient: d.recipient, at: showDate(d.updated_at, true), document: !!d.pdf_sha256, linkOn: d.link_active, simulated: d.simulated, test: isTest(d.detail) }));
   const view: View = {
     id, ref: p.ref, status: p.status, version: p.current_version, author: p.author, lastEditor: p.last_editor,
     me: { role: me.role, isAuthor: p.created_by === me.id, isLastEditor: p.current.created_by === me.id },

@@ -22,7 +22,7 @@ export function sendTools(failure: Failure | null): SendTools {
   if (!failure) return { makePdf, send: currentSender() };
   const simulated = (process.env.EMAIL_MODE || 'simulated') === 'simulated', send = simulated ? simulatedSender : nobody, test = { drill: true, note: simulated ? '' : TEST_NOTE };
   if (failure === 'document') return { ...test, makePdf, send, beforeDocument: () => { throw new Error('simulated failure'); } };
-  if (failure === 'email') return { ...test, makePdf, send: async () => { throw new SendRefused('the address was refused (simulated failure)'); } };
+  if (failure === 'email') return { ...test, makePdf, send: async () => { throw new SendRefused('The address was refused (simulated failure)'); } };
   // The email is accepted, but the answer never arrives. This is the case where a second try would send twice.
   if (failure === 'timeout') return { ...test, makePdf, send: async (e) => { await send(e); throw new Error('No answer in time (simulated failure).'); } };
   return { ...test, makePdf, send, beforeRecord: () => { throw new Error('simulated failure'); } };

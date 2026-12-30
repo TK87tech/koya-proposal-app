@@ -3,7 +3,7 @@ import type { Intake } from './intake';
 import { LEFT_OUT } from './text';
 
 /**
- * Removes the private budget, the price and the client's email address from text that goes to the writer.
+ * Removes the private budget, the price and the client's email address from text that goes to the writer, where they can be recognised. Not every wording is.
  * They have their own fields, but someone may repeat them in a long answer or in the material.
  * An amount is removed if its value is private and something shows that it is money: a currency, a price word, an hourly rate,
  * or the other end of the range. "10,000 orders" stays a fact. Amounts written in words are not recognised.
@@ -12,8 +12,8 @@ const CODES = 'USD|GBP|EUR|NGN|THB|AUD|CAD|ZAR|KES|GHS', SIGNS = '[$£€₦฿�
 const BEFORE = `(?:(?:\\b[A-Z]{1,2})?${SIGNS}|\\b(?:${CODES}))\\s?`, AFTER = `\\s?(?:(?:(?:US|Australian|Canadian)\\s)?(?:${CODES}|dollars?|pounds?|euros?|naira|baht|rand|shillings?|cedis?)\\b|${SIGNS})`;
 const CURRENCY_BEFORE = new RegExp(`${BEFORE}$`, 'i'), CURRENCY_AFTER = new RegExp(`^${AFTER}`, 'i');
 const BETWEEN = new RegExp(`^(?:${AFTER})?\\s*(?:[-–—]|(?:up )?to|and|or)\\s*(?:${BEFORE})?$`, 'i');
-/** 6000, 6,000.50, 6 000, 10k, 10 thousand. */
-const AMOUNT = /(?<![\d.,])(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?!\d)|\d+(?:,\d{3})*)(\.\d+)?(\s?(?:k|thousand|m|million)\b)?(?!\d|[.,]\d)/gi;
+/** 6000, 6,000.50, 6 000, 10k, 10 thousand, and 6.000,50 with a comma and exactly two digits for the cents. */
+const AMOUNT = /(?<![\d.,])((?:\d{1,3}(?:[. \u00a0\u202f]\d{3})+|\d+),\d{2}|\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?!\d)|\d+(?:,\d{3})*)(\.\d+)?(\s?(?:k|thousand|m|million)\b)?(?!\d|[.,]\d)/gi;
 const OTHER_MONEY = 'costs?|payments?|payable|paid|quote[ds]?|total|spent', SPENDING = 'pay(?:s|ing)?|spend(?:ing)?|afford';
 const OURS = `${SPENDING}|price[ds]?|pricing|fees?|budgets?|charge[ds]?|charging|invest(?:ment)?|(?:hourly |monthly )?rates?`;
 const PRICE_TALK = new RegExp(`\\b(?:${OTHER_MONEY}|${SPENDING}|price[ds]?|pricing|fees?|budgets?|charge[ds]?|invest(?:ment)?)\\b`, 'i');
@@ -42,7 +42,7 @@ export function withoutPrivate(i: Intake): (s: string) => string {
     const found: Found[] = [...part.matchAll(AMOUNT)].map((m) => {
       const start = m.index, end = start + m[0].length, rest = part.slice(end), by = scale(m[3]);
       // "10.000" is ten thousand in many countries.
-      const n = Number((/^\.\d{3}$/.test(m[2] ?? '') && m[1].length <= 3 ? m[1] + m[2].slice(1) : m[1] + (m[2] ?? '')).replace(/[,\s]/g, '')) * by;
+      const n = Number((/,\d{2}$/.test(m[1]) ? m[1].replace(/\./g, '').replace(',', '.') : /^\.\d{3}$/.test(m[2] ?? '') && m[1].length <= 3 ? m[1] + m[2].slice(1) : m[1] + (m[2] ?? '')).replace(/[,\s]/g, '')) * by;
       return { start, end, n, by, money: CURRENCY_BEFORE.test(part.slice(0, start)) || CURRENCY_AFTER.test(rest), count: COUNT.test(rest), secret: secrets.has(n), pair: false };
     });
     for (let k = 0; k + 1 < found.length; k++) {
