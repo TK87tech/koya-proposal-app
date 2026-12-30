@@ -81,9 +81,12 @@ export function Workspace({ v }: { v: View }) {
   const at = steps.findIndex(([, ok]) => !ok);
   const flagCard = (f: Mark) => (
     <div key={f.id} className={`flag ${f.severity === 'block' ? 'stop' : f.confirmed_by ? 'done' : 'warn'}`}>
-      <p><strong>{f.severity === 'block' ? 'Must be corrected' : f.confirmed_by ? `Confirmed by ${f.confirmed_by}` : 'Please confirm'}</strong> {f.message}</p>
+      <p><strong>{f.severity === 'block' ? 'Must be corrected' : f.confirmed_by ? `${f.kind === 'question' ? 'Settled' : 'Confirmed'} by ${f.confirmed_by}` : f.kind === 'question' ? 'Open question' : 'Please confirm'}</strong> {f.message}</p>
       {f.excerpt && <blockquote>{f.excerpt}</blockquote>}
-      {f.severity === 'confirm' && !f.confirmed_by && <button disabled={locked} onClick={() => run('confirm', { flag: f.id })}>Yes, this is right</button>}
+      {f.severity === 'confirm' && !f.confirmed_by && (f.kind === 'question'
+        // "Yes" does not answer an open question, so a person says that it is settled, or changes the proposal first.
+        ? <><p>If the answer changes the proposal, update the answers or the text first.</p><div className="row"><button disabled={locked} onClick={() => run('confirm', { flag: f.id })}>Settled, nothing to change</button><Link className="quiet" href={`/proposals/${v.id}/answers`}>Edit the answers</Link></div></>
+        : <button disabled={locked} onClick={() => run('confirm', { flag: f.id })}>Yes, this is right</button>)}
     </div>);
   const picker = (options: readonly (readonly [string, string])[]) => v.failureTests && (
     <label className="test"><span>Simulate a failure (test)</span><select value={failure} onChange={(e) => setFailure(e.target.value)}><option value="">No, run normally</option>{options.map(([x, label]) => <option key={x} value={x}>{label}</option>)}</select>{!v.simulatedEmail && failure && <span>No real email is sent in this test.</span>}</label>);
