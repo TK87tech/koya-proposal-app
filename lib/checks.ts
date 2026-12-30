@@ -3,6 +3,7 @@ import { unprintable } from './fonts';
 import type { Intake } from './intake';
 import { SECTION_TITLES, SECTIONS, type Sections } from './sections';
 import { feeTerm, timelineTerm } from './terms';
+import { isLeftOut, LEFT_OUT, pieces } from './text';
 
 /**
  * Checks the proposal text against what the salesperson typed.
@@ -119,6 +120,13 @@ function currencyOf(m: string): string[] | null {
   const hit = by.find(([re]) => re.test(s));
   return hit ? [hit[1]] : null;
 }
+const numbersIn = (t: string) => (t.match(PLAIN) ?? []).map(toNumber);
+/** Every amount in the private budget field: "$10,000", "10k", "ten thousand", and both ends of "8-10k". Also used to keep them away from the writer. */
+export function budgetAmounts(raw: string): number[] {
+  const t = plainWidth(raw);
+  const shared = [...t.matchAll(/(\d+(?:\.\d+)?)\s?(?:-|–|—|to|and)\s?[$£€₦฿₹₵¥]?\s?\d+(?:\.\d+)?\s?(k|thousand|m|million)\b/gi)].map((m) => Number(m[1]) * (/^m/i.test(m[2]) ? 1e6 : 1e3));
+  return uniq([...moneyIn(t).map(toNumber), ...numbersIn(t), ...shared]).filter((v) => v > 0);
+}
 const asMoney = (text: string): Money => ({ text, value: toNumber(text), currency: currencyOf(text) });
 const sameCurrency = (a: string[] | null, b: string[] | null) => !a || !b || a.some((c) => b.includes(c));
 
@@ -191,14 +199,20 @@ export function flag(section: string, kind: string, severity: Flag['severity'], 
 const plainWidth = (t: string) => t.replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0)).replace(/\uFFE1/g, '£').replace(/\uFFE5/g, '¥').replace(/\u3000/g, ' ');
 const plainAll = <T extends object>(o: T) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, typeof v === 'string' ? plainWidth(v) : v])) as T;
 
-export function checkProposal(rawIntake: Intake, rawSections: Sections, questions: string[] = []): Flag[] {
+/** The places the client will read that still contain "[left out]". */
+export const leftOut = (i: Intake, s: Sections) => clientTexts(i, s).filter(([, , text]) => isLeftOut(plainWidth(text)));
+/** Everything a person typed or accepted that is printed for the client. */
+const clientTexts = (i: Intake, s: Sections): [string, string, string][] => [['general', 'the client name', i.client_name], ['general', 'the company name', i.company_name], ['general', 'the salesperson name', i.salesperson_name],
+  ...SECTIONS.map((k): [string, string, string] => [k, 'this section', s[k] ?? '']), ['timeline', 'the timeline note', i.timeline_notes], ['pricing', 'the pricing note', i.pricing_notes]];
+
+/** `about` says what each question was asked about. `quotes` are the parts of the material the writer says it used. */
+export function checkProposal(rawIntake: Intake, rawSections: Sections, questions: string[] = [], more: { about?: Record<string, string>; quotes?: { quote: string; verified: boolean }[] } = {}): Flag[] {
   const i = plainAll(rawIntake), s = plainAll(rawSections);
   const out: Flag[] = [];
   const typed = [i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.timeline_notes, i.pricing_notes, i.supporting_material].join('\n');
   const typedLow = norm(typed).toLowerCase();
   // A note is never used as proof of itself.
   const typedWithoutNotes = norm([i.client_needs_summary, i.project_scope, i.exclusions, i.goals_and_objectives, i.recommended_services, i.supporting_material].join('\n')).toLowerCase();
-  const numbersIn = (t: string) => (t.match(PLAIN) ?? []).map(toNumber);
   const typedNumbers = numbersIn([typed, i.company_name, i.client_name, i.date_of_call].join('\n'));
   const typedNames = [typed, i.company_name, i.client_name, i.salesperson_name, i.supporting_name].join('\n').toLowerCase();
   /** "1,200 products" or "10k emails", with no currency and typed in exactly these words, is a count and not a price. */
@@ -212,9 +226,9 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
   const typedFreq = [...typed.matchAll(FREQ)].map((m) => perWord((m[1] ?? m[2]).toLowerCase()));
   const typedPct = [...typed.matchAll(PCT)].map((m) => toNumber(m[1]));
   const typedDates = (typed.match(DATE) ?? []).map((d) => norm(d).toLowerCase());
-  // Reads "$10,000", "10k", "ten thousand" and both ends of "8-10k".
-  const budget = [...moneyIn(i.private_budget).map(toNumber), ...numbersIn(i.private_budget), ...[...i.private_budget.matchAll(/(\d+)\s?(?:-|–|to)\s?\$?\d+\s?k\b/gi)].map((m) => Number(m[1]) * 1000)].filter((v) => v >= 100);
-  const fees = [i.fee_min, i.fee_max].filter((v): v is number => !!v);
+  const budget = budgetAmounts(i.private_budget).filter((v) => v >= 100);
+  // An older proposal may still hold amounts from before "Not agreed yet" was chosen. They are not terms.
+  const fees = (i.pricing_status === 'agreed' ? [i.fee_min, i.fee_max] : []).filter((v): v is number => !!v);
   const priced = i.pricing_status === 'agreed' && !!i.fee_min;
   const ours = i.currency ? [i.currency as string] : null;
   /** The confirmed fee: right number and right currency. A range must be given in full. */
@@ -336,19 +350,21 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
   }
 
   // The PDF would print other characters instead. Read from the text as typed, before any clean-up.
-  const printed: [string, string, string][] = [['general', 'the client name', rawIntake.client_name], ['general', 'the company name', rawIntake.company_name], ['general', 'the salesperson name', rawIntake.salesperson_name],
-    ...SECTIONS.map((k): [string, string, string] => [k, 'this section', rawSections[k] ?? '']), ['timeline', 'the timeline note', rawIntake.timeline_notes], ['pricing', 'the pricing note', rawIntake.pricing_notes]];
-  for (const [section, where, text] of printed) {
+  for (const [section, where, text] of clientTexts(rawIntake, rawSections)) {
     const chars = unprintable(text);
     if (chars.length) out.push(flag(section, 'characters', 'block', `The PDF cannot print ${chars.length > 1 ? 'these characters' : 'this character'} in ${where}: ${chars.slice(0, 12).join(' ')}${chars.length > 12 ? ' and more' : ''}. Write it in Latin letters, or remove it.`, ''));
   }
 
+  for (const [section, where, text] of leftOut(rawIntake, rawSections)) out.push(flag(section, 'left_out', 'block', `A private detail was removed from ${where}, and the mark "${LEFT_OUT}" stands in its place. Write this part again without the mark and without the private detail.`, sentences(plainWidth(text)).filter(isLeftOut).join(' ')));
+
   // A whole sentence from the supporting material may be an instruction or a private remark, so a person decides if the client may read it.
   const simple = (t: string) => ` ${t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim()} `;
-  const source = uniq(sentences(rawIntake.supporting_material)).filter((l) => simple(l).trim().length >= 12 && simple(l).trim().includes(' '));
+  const source = uniq([...pieces(rawIntake.supporting_material), ...(more.quotes ?? []).filter((x) => x.verified).map((x) => x.quote)]).filter((l) => simple(l).trim().length >= 12 && simple(l).trim().includes(' '));
   for (const k of SECTIONS) {
     const text = simple(rawSections[k] ?? '');
-    for (const l of source) if (text.includes(simple(l))) out.push(flag(k, 'copied', 'confirm', 'This sentence is copied word for word from the supporting material. May the client read it?', l));
+    const found = source.filter((l) => text.includes(simple(l)));
+    // A quote and a sentence often overlap. Only the longest text is shown.
+    for (const [n, l] of found.entries()) if (!found.some((x, m) => m !== n && simple(x).includes(simple(l)) && (simple(x) !== simple(l) || m < n))) out.push(flag(k, 'copied', 'confirm', 'This sentence is copied word for word from the supporting material. May the client read it?', l));
   }
 
   // Notes are printed for the client. Code cannot understand every wording, so a person always compares them with the terms.
@@ -371,10 +387,10 @@ export function checkProposal(rawIntake: Intake, rawSections: Sections, question
         || (numbers.some((v) => fees.includes(v)) && every !== null && !(BASIS[i.fee_basis] ?? []).includes(every));
     }).map(quote));
     if (price.length) out.push(flag('pricing', 'material_price', 'confirm', `The supporting material says ${price.slice(0, 4).join(' and ')}. The proposal will say ${feeTerm(i).label}, ${feeTerm(i).value}. Is that right?`, '', price.join()));
-    const time = uniq(lines.filter((l) => [...durations(l), ...looseDurations(l)].some((d) => !/^(?:minute|hour)$/.test(d.unit) && !(agreed && same(d, agreed)))).map(quote));
+    const time = uniq(lines.filter((l) => [...durations(l), ...looseDurations(l)].some((d) => (!/^(?:minute|hour)$/.test(d.unit) || OUR_DELIVERY.test(l)) && !(agreed && same(d, agreed)))).map(quote));
     if (time.length) out.push(flag('timeline', 'material_time', 'confirm', `The supporting material says ${time.slice(0, 4).join(' and ')}. The proposal will say ${timelineTerm(i).value}. Is that right?`, '', time.join()));
   }
-  for (const qn of questions) out.push(flag('general', 'question', 'confirm', `Question from the writer: ${qn}`, '', qn));
+  for (const qn of questions) out.push(flag('general', 'question', 'confirm', `Question from the writer: ${qn}`, '', Object.hasOwn(more.about ?? {}, qn) ? `${qn}|${more.about![qn]}` : qn));
   const seen = new Set<string>();
   return out.filter((f) => !seen.has(f.id) && seen.add(f.id));
 }

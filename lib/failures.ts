@@ -1,7 +1,7 @@
 import { currentSender, SendRefused, simulatedSender, type Sender } from './email';
 import { AppError } from './errors';
 import { makeCheckedPdf as makePdf } from './pdf';
-import type { SendTools } from './proposals';
+import { TEST_NOTE, type SendTools } from './proposals';
 
 /** Failures that a signed-in person can cause on purpose, for the tests and the video. Off unless ALLOW_FAILURE_TESTS is "true". */
 export type Failure = 'document' | 'approval' | 'email' | 'timeout' | 'log';
@@ -20,10 +20,10 @@ const nobody: Sender = async () => ({ id: 'drill' });
 /** The normal tools, or, for a drill, tools that fail on purpose and never include a real sender. */
 export function sendTools(failure: Failure | null): SendTools {
   if (!failure) return { makePdf, send: currentSender() };
-  const send = (process.env.EMAIL_MODE || 'simulated') === 'simulated' ? simulatedSender : nobody;
-  if (failure === 'document') return { makePdf, send, beforeDocument: () => { throw new Error('simulated failure'); } };
-  if (failure === 'email') return { makePdf, send: async () => { throw new SendRefused('the address was refused (simulated failure)'); } };
+  const simulated = (process.env.EMAIL_MODE || 'simulated') === 'simulated', send = simulated ? simulatedSender : nobody, test = { drill: true, note: simulated ? '' : TEST_NOTE };
+  if (failure === 'document') return { ...test, makePdf, send, beforeDocument: () => { throw new Error('simulated failure'); } };
+  if (failure === 'email') return { ...test, makePdf, send: async () => { throw new SendRefused('the address was refused (simulated failure)'); } };
   // The email is accepted, but the answer never arrives. This is the case where a second try would send twice.
-  if (failure === 'timeout') return { makePdf, send: async (e) => { await send(e); throw new Error('No answer in time (simulated failure).'); } };
-  return { makePdf, send, beforeRecord: () => { throw new Error('simulated failure'); } };
+  if (failure === 'timeout') return { ...test, makePdf, send: async (e) => { await send(e); throw new Error('No answer in time (simulated failure).'); } };
+  return { ...test, makePdf, send, beforeRecord: () => { throw new Error('simulated failure'); } };
 }

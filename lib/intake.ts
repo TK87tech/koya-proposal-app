@@ -21,7 +21,12 @@ const whole = number(/^[1-9]\d{0,3}$/, 'Type a whole number, like 4. For half we
 
 export const CURRENCIES = ['USD', 'GBP', 'EUR', 'NGN', 'THB', 'AUD', 'CAD', 'ZAR', 'KES', 'GHS'] as const;
 
-export const IntakeSchema = z.object({
+/** When something is not agreed, its number fields are not on the form, so whatever is still in them is cleared and never read. The notes stay. */
+export function clearHidden<T extends Record<string, unknown>>(raw: T): T {
+  return { ...raw, ...(raw.pricing_status === 'agreed' ? {} : { fee_min: '', fee_max: '' }), ...(raw.timeline_status === 'agreed' ? {} : { timeline_min: '', timeline_max: '' }) };
+}
+
+export const IntakeSchema = z.preprocess((raw) => (raw && typeof raw === 'object' && !Array.isArray(raw) ? clearHidden(raw as Record<string, unknown>) : raw), z.object({
   client_name: line(120),
   client_email: line(200),
   company_name: line(160),
@@ -46,7 +51,7 @@ export const IntakeSchema = z.object({
   private_budget: t(200),
   supporting_material: t(30000),
   supporting_name: line(200),
-});
+}));
 export type Intake = z.infer<typeof IntakeSchema>;
 
 export interface Gap { field: string; label: string; question: string; level: 'write' | 'submit' }
@@ -83,11 +88,11 @@ export function findGaps(i: Intake, today = new Date()): Gap[] {
   if (i.timeline_status === '') add('timeline_min', 'Timeline', 'How long will the work take? If it is not agreed, choose "Not agreed yet".', 'submit');
   if (i.timeline_status === 'agreed' && !i.timeline_min) add('timeline_min', 'Timeline', 'The timeline is marked as agreed, but no length is given.', 'submit');
   if (i.timeline_status === 'agreed' && !i.timeline_unit) add('timeline_unit', 'Timeline', 'Is the timeline in days, weeks or months?', 'submit');
-  if (i.timeline_min && i.timeline_max && i.timeline_max < i.timeline_min) add('timeline_max', 'Timeline', 'The longest time is shorter than the shortest time.', 'submit');
+  if (i.timeline_status === 'agreed' && i.timeline_min && i.timeline_max && i.timeline_max < i.timeline_min) add('timeline_max', 'Timeline', 'The longest time is shorter than the shortest time.', 'submit');
   if (i.pricing_status === '') add('fee_min', 'Price', 'What price was discussed? If it is not agreed, choose "Not agreed yet".', 'submit');
   if (i.pricing_status === 'agreed' && !i.fee_min) add('fee_min', 'Price', 'The price is marked as agreed, but no amount is given.', 'submit');
   if (i.pricing_status === 'agreed' && !i.currency) add('currency', 'Price', 'Which currency is the price in?', 'submit');
   if (i.pricing_status === 'agreed' && !i.fee_basis) add('fee_basis', 'Price', 'Is this a one-time fee, a monthly fee or an hourly rate?', 'submit');
-  if (i.fee_min && i.fee_max && i.fee_max < i.fee_min) add('fee_max', 'Price', 'The highest price is lower than the lowest price.', 'submit');
+  if (i.pricing_status === 'agreed' && i.fee_min && i.fee_max && i.fee_max < i.fee_min) add('fee_max', 'Price', 'The highest price is lower than the lowest price.', 'submit');
   return gaps;
 }

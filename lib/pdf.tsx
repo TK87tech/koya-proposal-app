@@ -75,8 +75,20 @@ export async function makePdf(proposal: ClientProposal, draft = false, label = '
     </Document>);
 }
 
-/** Spaces and line breaks move when text is set in lines, and a hyphen appears where a very long word is split, so they are not compared. */
-const letters = (t: string) => t.normalize('NFKC').replace(/[\s\p{Cf}\p{Pd}]/gu, '');
+/** Spaces and line breaks move when text is set in lines, so they are not compared. */
+const solid = (t: string) => t.normalize('NFKC').replace(/[\s\p{Cf}]/gu, '');
+/** A hyphen appears where a very long word is split, so dashes are not compared, except between two digits: "1-2 months" is not "12 months". */
+const dashes = (t: string) => t.replace(/(?<=\d)\p{Pd}(?=\d)/gu, '\ue001').replace(/\p{Pd}/gu, '').replace(/\ue001/g, '-');
+/** Marks where the PDF may add a hyphen between two digits: inside a word that is long enough to be split. */
+const SPLIT = '\ue000';
+const splits = (t: string) => t.replace(/\S{41,}/gu, (w) => w.replace(/(?<=\d)(?=\d)/g, SPLIT));
+/** Compares letter by letter. Gives -1 if all of it is the same, otherwise the place in the approved text where the difference starts. */
+function difference(want: string, found: string, at: number): number {
+  for (let k = 0; k < want.length; k++) {
+    if (want[k] === SPLIT) { if (found[at] === '-') at++; } else if (want[k] === found[at]) at++; else return k;
+  }
+  return at === found.length ? -1 : want.length;
+}
 const prose = (t: string) => blocks(t).map((b) => (b.type === 'text' ? b.text : b.items.map((x) => x.mark + x.text).join(' '))).join(' ');
 
 /** Reads the finished PDF back and compares it with the approved proposal: every word, once, in the right order. */
@@ -84,23 +96,27 @@ export async function checkPdf(pdf: Buffer, approved: ClientProposal): Promise<v
   const p = printable(approved);
   const { extractText, getDocumentProxy } = await import('unpdf');
   const { text: pages } = await extractText(await getDocumentProxy(new Uint8Array(pdf)), { mergePages: false });
-  const foot = (n: number) => letters(`${p.ref}, version ${p.version}Page ${n + 1} of ${pages.length}`);
-  const found = pages.map((t, n) => letters(t).replace(foot(n), '')).join('');
+  const foot = (n: number) => solid(`${p.ref}, version ${p.version}Page ${n + 1} of ${pages.length}`);
+  // The pages are joined first, because a line or a page may end after "1-" and go on with "2".
+  const found = dashes(pages.map((t, n) => solid(t).replace(foot(n), '')).join(''));
   const parts: [string, string][] = [
     ['names', `Proposal for ${p.company_name} Prepared for ${p.client_name} Prepared by ${p.salesperson_name} Date: ${showDate(p.prepared)}`],
     ['introduction', `1. Introduction ${prose(p.sections.introduction)}`], ['project scope', `2. Project scope ${prose(p.sections.scope)}`], ['recommended approach', `3. Recommended approach ${prose(p.sections.approach)}`], ['deliverables', `4. Deliverables ${prose(p.sections.deliverables)}`],
     ['timeline', `5. Timeline ${p.timeline.label} ${p.timeline.value} ${prose(p.timeline.note)}`], ['pricing', `6. Pricing ${p.fee.label} ${p.fee.value} ${prose(p.fee.note)}`],
     ['next steps', `7. Next steps ${prose(p.sections.next_steps)}`], ['signature', `Warm regards, ${p.salesperson_name} Koya Talent`],
   ];
+  // The parts are compared as one text, because a part may end with "1-" just before a heading that starts with "2".
+  const upTo = (n: number) => dashes(solid(splits(parts.slice(0, n).map(([, x]) => x).join('\n'))));
+  const want = upTo(parts.length);
   // Only our own name and marks, such as "Test copy", may stand before the title.
-  let at = found.indexOf(letters(parts[0][1]));
-  if (at < 0) throw new Error('the names in the PDF are not the same as in the approved text');
-  for (const [name, text] of parts) {
-    const want = letters(text);
-    if (!found.startsWith(want, at)) throw new Error(`the ${name} in the PDF is not the same as in the approved text`);
-    at += want.length;
+  let furthest = -1;
+  for (let at = found.indexOf('Proposalfor'); at >= 0; at = found.indexOf('Proposalfor', at + 1)) {
+    const place = difference(want, found, at);
+    if (place < 0) return;
+    furthest = Math.max(furthest, place);
   }
-  if (at !== found.length) throw new Error('the PDF is not the same as the approved text');
+  const wrong = furthest < 0 ? parts[0] : parts.find((_, n) => upTo(n + 1).length > furthest);
+  throw new Error(wrong ? `the ${wrong[0]} in the PDF is not the same as in the approved text` : 'the PDF is not the same as the approved text');
 }
 /** For sending: a document that is not complete is an error, so it is never saved or sent. */
 export async function makeCheckedPdf(p: ClientProposal): Promise<Buffer> {

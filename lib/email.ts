@@ -11,6 +11,9 @@ export type Sender = (e: Email) => Promise<{ id: string }>;
 /** The provider clearly said no, so nothing was sent and a retry is safe. Any other error means "we do not know". */
 export class SendRefused extends Error {}
 
+/** Addresses that are reserved for examples and tests. Real email must never go there. */
+export const isMadeUp = (address: string) => /(?:^|\.)(?:example\.(?:com|org|net)|example|test|invalid|localhost)$/.test(address.normalize('NFKC').toLowerCase().trim().replace(/\.+$/, '').split('@').at(-1)!);
+
 const list = (words: string[]) => (words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words.at(-1)}`);
 
 /** The brief's email template, but it only mentions what this proposal really contains. */

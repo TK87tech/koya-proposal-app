@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { claudeWriter } from './claude';
 import { AppError } from './errors';
 import { findGaps, type Intake } from './intake';
+import { withoutPrivate } from './private';
 import { AI_SECTIONS, isAiSection, SECTION_TITLES, STANDARD_NEXT_STEPS, type AiSectionKey, type Sections } from './sections';
+import { isLeftOut, pieces } from './text';
 
 /**
  * Writes the proposal text. Fake mode is at the end of this file, the live writer is in lib/claude.ts.
@@ -13,43 +15,6 @@ import { AI_SECTIONS, isAiSection, SECTION_TITLES, STANDARD_NEXT_STEPS, type AiS
 /** The only fields the writer may see. A new form field stays private until it is added here. */
 const SENT = ['client_name', 'company_name', 'date_of_call', 'salesperson_name', 'client_needs_summary', 'project_scope', 'exclusions', 'goals_and_objectives', 'recommended_services', 'supporting_name', 'supporting_material'] as const;
 export type AiInput = Pick<Intake, (typeof SENT)[number]>;
-const escaped = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const MONEY_WORD = '\\b(?:price[ds]?|pricing|fees?|budgets?|costs?|pay(?:s|ing|ments?|able)?|paid|charge[ds]?|invest(?:ment)?|quote[ds]?|total|spend(?:ing)?|spent|afford)\\b';
-const PRICE_TALK = new RegExp(MONEY_WORD, 'i');
-/** The amount belongs to the price word itself, such as "a budget of about 10,000". */
-const LINKED = `(?<=${MONEY_WORD}[\\s:,(]*(?:(?:of|is|was|be|at|to|an?|about|around|only|up|roughly|nearly|under|over|than|more|less|no)[\\s:,]+){0,4})`;
-/**
- * The email address, the private budget and the price have their own fields, but someone may repeat them in a long answer or the material.
- * An amount is removed if a currency stands beside it, or if its sentence is about a price. "6,000 orders" stays a fact.
- */
-function withoutPrivate(i: Intake): (s: string) => string {
-  const budget = [...i.private_budget.matchAll(/(\d[\d,]*(?:\.\d+)?)\s?(k\b)?/gi)].map((m) => Number(m[1].replace(/,/g, '')) * (m[2] ? 1000 : 1));
-  const sign = '(?:[A-Z]{0,2}[$£€₦฿₹₵¥]|\\b(?:USD|GBP|EUR|NGN|THB|AUD|CAD|ZAR|KES|GHS))', name = '(?:USD|GBP|EUR|NGN|THB|AUD|CAD|ZAR|KES|GHS|dollars?|pounds?|euros?|naira|baht|rand|shillings?|cedis?)\\b';
-  const withCurrency: RegExp[] = [], alone: RegExp[] = [];
-  for (const n of new Set([i.fee_min, i.fee_max, ...budget])) {
-    if (!n) continue;
-    const forms = [n.toFixed(2), ...(Number.isInteger(n) ? [n.toFixed(1), `${n.toLocaleString('en-US')}.0`] : []), n.toLocaleString('en-US', { minimumFractionDigits: 2 }), String(n), n.toLocaleString('en-US')].map(escaped);
-    if (n >= 1000) forms.push(`${escaped(String(n / 1000))}\\s?k\\b`);
-    const amount = `(?<![\\d.,])(?:${[...new Set(forms)].join('|')})(?!\\d|[.,]\\d)`;
-    withCurrency.push(new RegExp(`${sign}\\s?${amount}|${amount}\\s?(?:${name}|[$£€₦฿₹₵¥])`, 'gi'));
-    // A small number in the budget field, such as "3 months", is too common to remove on its own.
-    if (n < 100) continue;
-    // A plural word straight after it, such as "orders", makes it a count, unless the amount belongs to the price word.
-    alone.push(new RegExp(`${LINKED}${amount}`, 'gi'), new RegExp(`${amount}(?!\\s+(?!(?:plus|less|unless|this|across)\\b)[a-z]{3,}s\\b)`, 'gi'));
-  }
-  const drop = (t: string, all: RegExp[]) => all.reduce((x, r) => x.replace(r, '[left out]'), t);
-  return (text) => {
-    let before = '';
-    return (i.client_email ? text.replace(new RegExp(escaped(i.client_email), 'gi'), '[left out]') : text).split(/((?<=[.!?])\s+|\n+)/).map((part) => {
-      if (!part.trim()) return part;
-      // "Budget:" on one line and "10,000" on the next belong together.
-      const about = /[a-z]{3}/i.test(part) ? part : `${before} ${part}`;
-      before = part;
-      const clean = drop(part, withCurrency);
-      return PRICE_TALK.test(about) ? drop(clean, alone) : clean;
-    }).join('');
-  };
-}
 export function aiInput(i: Intake): AiInput {
   const clean = withoutPrivate(i);
   return Object.fromEntries(SENT.map((k) => [k, clean(i[k])])) as AiInput;
@@ -84,23 +49,34 @@ export const SectionSchema = z.strictObject({ text, ...extras });
 export interface Quote { section: AiSectionKey; quote: string; verified: boolean }
 /** Which material each section was written from, as a fingerprint. */
 export type WrittenFrom = Partial<Record<AiSectionKey, string>>;
-interface Result { material_used: Quote[]; questions: string[]; written_from: WrittenFrom; simulated: boolean; attempts: number }
+/** The answers the text is written from. The recipient, the names, the price and the timeline are not here, because the writer's text does not depend on them. */
+export const ANSWERS = ['client_needs_summary', 'project_scope', 'exclusions', 'goals_and_objectives', 'recommended_services'] as const;
+export type AnswerPrints = Partial<Record<(typeof ANSWERS)[number], string>>;
+/** What each section was written from, and what each question was asked about. All of it is stored as fingerprints. */
+export interface Origin { written_from?: WrittenFrom; answers_from?: Partial<Record<AiSectionKey, AnswerPrints>>; asked_about?: Record<string, string> }
+interface Result extends Origin { material_used: Quote[]; questions: string[]; simulated: boolean; attempts: number }
 export interface Draft extends Result { sections: Sections }
 export interface SectionDraft extends Result { section: AiSectionKey; text: string }
 
 const plain = (s: string) => s.normalize('NFKC').replace(/[“”]/g, '"').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
 /** A quote counts only if it is really in the material. A very short quote would match anything, so it does not count. */
 const isInMaterial = (quote: string, material: string) => plain(quote).length >= 12 && plain(material).includes(plain(quote));
-export const materialHash = (i: Intake) => createHash('sha256').update(plain(i.supporting_material)).digest('hex').slice(0, 16);
+const print = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
+export const materialHash = (i: Intake) => print(plain(i.supporting_material));
+export const answerPrints = (i: Intake): AnswerPrints => Object.fromEntries(ANSWERS.map((k) => [k, print(plain(i[k] ?? ''))]));
+const origin = (i: Intake, sections: readonly AiSectionKey[], questions: string[]): Origin => {
+  const answers = answerPrints(i), about = print(JSON.stringify([answers, materialHash(i)]));
+  return { written_from: Object.fromEntries(sections.map((k) => [k, materialHash(i)])), answers_from: Object.fromEntries(sections.map((k) => [k, answers])), asked_about: Object.fromEntries(questions.map((x) => [x, about])) };
+};
 const checkQuotes = (used: Omit<Quote, 'verified'>[], i: Intake): Quote[] => used.map((m) => ({ ...m, verified: isInMaterial(m.quote, i.supporting_material) }));
 
 /** The quotes, looked up again in the material as it is now. The saved "verified" is never trusted, because the material may have changed. */
 export const currentQuotes = (d: Pick<Result, 'material_used'>, i: Intake): Quote[] => checkQuotes(d.material_used, i);
+const unknownSources = (d: Pick<Result, 'material_used'>, i: Intake) => currentQuotes(d, i).filter((m) => !m.verified).map((m) => `The ${SECTION_TITLES[m.section]} section says it used "${m.quote}", but this is not in the supporting material. Where does it come from?`);
 /** Questions for a person, for checkProposal(). A quote that is not in the material becomes one too. */
-export const reviewQuestions = (d: Pick<Result, 'questions' | 'material_used'>, i: Intake): string[] => [
-  ...d.questions,
-  ...currentQuotes(d, i).filter((m) => !m.verified).map((m) => `The ${SECTION_TITLES[m.section]} section says it used "${m.quote}", but this is not in the supporting material. Where does it come from?`),
-];
+export const reviewQuestions = (d: Pick<Result, 'questions' | 'material_used'>, i: Intake): string[] => [...d.questions, ...unknownSources(d, i)];
+/** What each question is about, so that an old answer does not settle a new question. Older proposals have no notes about this and keep their answers. */
+export const questionsAbout = (d: Pick<Result, 'material_used' | 'asked_about'>, i: Intake): Record<string, string> => (d.asked_about ? { ...d.asked_about, ...Object.fromEntries(unknownSources(d, i).map((x) => [x, materialHash(i)])) } : {});
 
 function currentModel(): { model: Model; simulated: boolean } {
   const mode = process.env.AI_MODE || 'fake';
@@ -139,7 +115,7 @@ export async function writeDraft(i: Intake, use?: Model, log?: LogCall): Promise
   const { model, simulated } = use ? { model: use, simulated: true } : currentModel();
   const { value, attempts } = await ask(model, { input: aiInput(i) }, DraftSchema, log);
   const { material_used, questions, ...written } = value;
-  return { sections: { ...written, next_steps: STANDARD_NEXT_STEPS }, material_used: checkQuotes(material_used, i), questions, written_from: Object.fromEntries(AI_SECTIONS.map((k) => [k, materialHash(i)])), simulated, attempts };
+  return { sections: { ...written, next_steps: STANDARD_NEXT_STEPS }, material_used: checkQuotes(material_used, i), questions, ...origin(i, AI_SECTIONS, questions), simulated, attempts };
 }
 
 /** Rewrites one section and returns only that section, so the others cannot change. */
@@ -152,14 +128,13 @@ export async function rewriteSection(i: Intake, sections: Sections, section: str
   const { value, attempts } = await ask(model, { input: aiInput(i), section, current, instruction: clean(instruction.trim().slice(0, 1000)) }, SectionSchema, log);
   // Quotes are only kept for the section that was rewritten.
   const used = value.material_used.filter((m) => m.section === section);
-  return { section, text: value.text, material_used: checkQuotes(used, i), questions: value.questions, written_from: { [section]: materialHash(i) }, simulated, attempts };
+  return { section, text: value.text, material_used: checkQuotes(used, i), questions: value.questions, ...origin(i, [section], value.questions), simulated, attempts };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Fake mode. Arranges the salesperson's own words with fixed sentences. No Claude, no cost.
 // It shows that the steps work. It says nothing about how well Claude writes.
 
-const lines = (s: string) => s.split(/\n+|(?<=[.!?;])\s+/).map((l) => l.replace(/^[-*•\s]+|[;\s]+$/g, '')).filter(Boolean);
 const end = (s: string) => (/[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
 const words = (s: string) => new Set(s.toLowerCase().match(/[a-z]{5,}/g) ?? []);
 
@@ -167,8 +142,8 @@ const words = (s: string) => new Set(s.toLowerCase().match(/[a-z]{5,}/g) ?? []);
 function bestQuote(i: AiInput): string {
   const topic = words(`${i.client_needs_summary} ${i.project_scope} ${i.recommended_services}`);
   let best = '', top = 0;
-  for (const l of lines(i.supporting_material)) {
-    if (l.length < 12 || l.length > 600 || /[$£€₦฿]|\b(?:price|fee|cost|budget|quote[ds]?|USD|GBP|EUR|NGN)\b/i.test(l)) continue;
+  for (const l of pieces(i.supporting_material)) {
+    if (l.length < 12 || l.length > 600 || isLeftOut(l) || /[$£€₦฿]|\b(?:price|fee|cost|budget|quote[ds]?|USD|GBP|EUR|NGN)\b/i.test(l)) continue;
     const score = [...words(l)].filter((w) => topic.has(w)).length;
     if (score > top) { best = l; top = score; }
   }
@@ -181,9 +156,9 @@ export const fakeModel: Model = async ({ input: i, section, instruction }) => {
   const goals = i.goals_and_objectives ? `\n\nWhat you want from this work: ${end(i.goals_and_objectives)}` : '';
   const all: Record<AiSectionKey, string> = {
     introduction: `Thank you for speaking with us${day}. This is what we understood about ${i.company_name}: ${end(i.client_needs_summary)}${goals}`,
-    scope: `${end(i.project_scope)}${i.exclusions.trim() ? `\n\nNot included:\n${lines(i.exclusions).map((l) => `- ${end(l)}`).join('\n')}` : ''}`,
+    scope: `${end(i.project_scope)}${i.exclusions.trim() ? `\n\nNot included:\n${pieces(i.exclusions).map((l) => `- ${end(l)}`).join('\n')}` : ''}`,
     approach: `We will start by confirming with you how the work is done today. We will then prepare the services listed in this proposal and review them with you.${quote ? `\n\nWe will also take this into account from the material you shared: ${end(quote)}` : ''}`,
-    deliverables: lines(i.recommended_services).map((l) => `- ${end(l)}`).join('\n'),
+    deliverables: pieces(i.recommended_services).map((l) => `- ${end(l)}`).join('\n'),
   };
   const material_used = quote ? [{ section: 'approach', quote }] : [];
   if (!section) {

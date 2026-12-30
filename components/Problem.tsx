@@ -9,6 +9,8 @@ const NEXT: Record<string, string> = {
   earlier_unresolved: 'Answer the question about the earlier email on this page. Then you can send this version.',
   old_version: 'Share the current version instead.',
   sent_not_logged: 'Do not send it again. Wait 2 minutes and reload this page. The app will then ask you to check the Sent folder and record the result.',
+  made_up_address: 'Press "Edit the answers" and change the client\'s email. The new version needs a new approval.',
+  left_out: 'Edit the marked text, then submit it for approval again.',
   sending: 'Wait a moment, then reload the page to see the result.',
   approval_failed: 'Reload the page to see the current status. If it still says "Waiting for approval", approve it again.',
   ai_failed: 'Press the button again, or write the sections by hand. Your answers are saved.',

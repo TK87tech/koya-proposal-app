@@ -2,7 +2,7 @@
 import Link from 'next/link';
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { EXAMPLE, FIELD, fieldName } from '@/lib/fields';
-import { CURRENCIES, findGaps, IntakeSchema, type Intake } from '@/lib/intake';
+import { clearHidden, CURRENCIES, findGaps, IntakeSchema, type Intake } from '@/lib/intake';
 import { act, canReload, post, type Failed } from './post';
 import { Problem } from './Problem';
 
@@ -20,14 +20,21 @@ export function IntakeForm({ initial, edit, example, today, me }: Props) {
   // Set when the answers are saved but the draft request got no answer and the saved page cannot be opened yet.
   const [saved, setSaved] = useState('');
   const leaving = useRef(false), top = useRef<HTMLDivElement>(null);
-  const changed = KEYS.filter((k) => v[k] !== start[k]);
+  const differs = (...ks: Key[]) => ks.some((k) => v[k] !== start[k]);
+  // An amount or a time only counts while it is agreed, so that answer goes with it.
+  const changed = KEYS.filter((k) => differs(k) || (k === 'pricing_status' && v[k] === 'agreed' && differs('fee_min', 'fee_max')) || (k === 'timeline_status' && v[k] === 'agreed' && differs('timeline_min', 'timeline_max')));
 
   useEffect(() => {
     const warn = (e: BeforeUnloadEvent) => { if (changed.length && !leaving.current) e.preventDefault(); };
     addEventListener('beforeunload', warn); return () => removeEventListener('beforeunload', warn);
   });
   const show = () => setTimeout(() => (document.querySelector<HTMLElement>('[aria-invalid="true"]') ?? top.current)?.scrollIntoView({ block: 'center' }), 0);
-  const set = (k: Key, value: string) => { setV((x) => ({ ...x, [k]: value })); setBad(({ [k]: _, ...rest }) => rest); };
+  const set = (k: Key, value: string) => {
+    // Choosing "Not agreed yet" also clears the numbers that disappear, so they cannot block or confuse anything later.
+    setV((x) => { const y = { ...x, [k]: value }; return k === 'pricing_status' || k === 'timeline_status' ? clearHidden(y) : y; });
+    const gone = k === 'pricing_status' ? [k, 'fee_min', 'fee_max'] : k === 'timeline_status' ? [k, 'timeline_min', 'timeline_max'] : [k];
+    setBad((b) => Object.fromEntries(Object.entries(b).filter(([x]) => !gone.includes(x))));
+  };
   const go = (path: string) => { leaving.current = true; location.assign(path); };
 
   async function save(e: FormEvent, write: boolean) {

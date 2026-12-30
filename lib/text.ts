@@ -1,5 +1,10 @@
 /** Splits a section into paragraphs and lists. The screen, the client page and the PDF all use this, so they show the same thing. */
 export type Block = { type: 'text'; text: string } | { type: 'list'; items: { mark: string; text: string }[] };
+/** Stands where a private detail was removed before the text went to the writer. It must never be printed. */
+export const LEFT_OUT = '[left out]';
+export const isLeftOut = (s: string) => /\[\s*left[\s-]*out\s*\]/i.test(s);
+/** One way to split text, used by the simulated writer and by the check for copied sentences, so that neither can miss a piece the other sees. */
+export const pieces = (s: string) => s.split(/\n+|(?<=[.!?;])\s+/).map((l) => l.replace(/^[-*•\s]+|[;\s]+$/g, '')).filter(Boolean);
 const ITEM = /^\s*([-*•]|\d{1,2}[.)])\s+(.*)$/;
 
 export function blocks(s: string): Block[] {

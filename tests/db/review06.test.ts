@@ -29,7 +29,7 @@ const list = async (show = '') => { const { default: Page } = await import('../.
 describe('H1: drills never reach a real sender', () => {
   const DRILLS: Failure[] = ['document', 'email', 'timeout', 'log'];
   for (const f of DRILLS) for (const before of [null, 'email'] as const) it(`gmail mode, ${f}${before ? ' after an earlier try' : ''}: zero calls`, async () => {
-    const id = await approved(); vi.stubEnv('EMAIL_MODE', 'gmail'); if (before) await refused(run(id, before));
+    const id = await approved({ client_email: 'client@stand-in-only.com' }); vi.stubEnv('EMAIL_MODE', 'gmail'); if (before) await refused(run(id, before));
     await refused(run(id, f)); expect(gmail.calls).toBe(0); expect((await at(id)).status).not.toBe('sent'); expect(await mails(id)).toHaveLength(0);
     if (f === 'log') await q("update deliveries set updated_at = now() - interval '121 seconds' where proposal_id = $1", [id]);
     if (f === 'timeout' || f === 'log') { expect((await at(id)).status).toBe('uncertain'); await P.resolveDelivery(ids.sales, id, 2, false); }
@@ -78,7 +78,7 @@ describe('H5: the material is checked again', () => {
   });
   it('a confirmation counts only for that material', async () => { const id = await setup(); await P.saveEdit(ids.sales, id, 2, { intake: { supporting_material: NEW } }); await confirmAll(ids.sales, id); expect(await flags(id)).toEqual([]); await P.saveEdit(ids.sales, id, 3, { intake: { supporting_material: `${NEW} Again.` } }); expect((await flags(id)).some((x) => x.kind === 'material_changed')).toBe(true); });
   it('unchanged material stays clean, also after another edit, and a new draft settles it', async () => {
-    const id = await setup(); await P.saveEdit(ids.sales, id, 2, { intake: { goals_and_objectives: 'Fewer mistakes in the orders.' } }); expect(await flags(id)).toEqual([]);
+    const id = await setup(); await P.saveEdit(ids.sales, id, 2, { intake: { client_email: 'other@example.com' } }); expect(await flags(id)).toEqual([]);
     await P.saveEdit(ids.sales, id, 3, { intake: { supporting_material: NEW } }); await P.generateDraft(ids.sales, id, 4); expect((await flags(id)).some((x) => x.kind === 'material_changed')).toBe(false);
   });
   it('an old suggestion is checked against the new material', async () => {

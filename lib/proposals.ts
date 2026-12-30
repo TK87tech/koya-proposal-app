@@ -1,14 +1,14 @@
 import { createHash, randomBytes } from 'crypto';
 import type { PoolClient } from 'pg';
-import { currentQuotes, materialHash, reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type Call, type LogCall, type Model, type Quote, type WrittenFrom } from './ai';
+import { answerPrints, ANSWERS, currentQuotes, materialHash, questionsAbout, reviewQuestions, rewriteSection, stopIfMissing, writeDraft, type AnswerPrints, type Call, type LogCall, type Model, type Origin, type Quote } from './ai';
 import { loadUser, mustBeApprover, type User } from './auth';
-import { checkProposal, flag, type Flag } from './checks';
+import { checkProposal, flag, leftOut, type Flag } from './checks';
 import { pool, q, tx, type Q } from './db';
-import { currentSender, proposalEmail, SendRefused, type Sender } from './email';
+import { currentSender, isMadeUp, proposalEmail, SendRefused, type Sender } from './email';
 import { AppError, isDbDown } from './errors';
 import { fieldName } from './fields';
 import { findGaps, IntakeSchema, type Gap, type Intake } from './intake';
-import { AI_SECTIONS, EMPTY_SECTIONS, isSection, SECTION_TITLES, SECTIONS, STANDARD_NEXT_STEPS, type SectionKey, type Sections } from './sections';
+import { AI_SECTIONS, EMPTY_SECTIONS, isSection, SECTION_TITLES, SECTIONS, STANDARD_NEXT_STEPS, type AiSectionKey, type SectionKey, type Sections } from './sections';
 import { feeTerm, timelineTerm } from './terms';
 
 /**
@@ -16,7 +16,7 @@ import { feeTerm, timelineTerm } from './terms';
  * Every write names the version it started from. Versions are added, never changed.
  */
 export type Status = 'draft' | 'submitted' | 'changes_requested' | 'approved';
-export interface AiNotes { simulated?: boolean; questions: string[]; material_used: Quote[]; written_from?: WrittenFrom }
+export interface AiNotes extends Origin { simulated?: boolean; questions: string[]; material_used: Quote[] }
 export interface Version { version: number; intake: Intake; sections: Sections; ai: AiNotes; content_hash: string; change: string; created_by: string; created_at: Date }
 interface Row { id: string; ref: string; created_by: string; status: Status; current_version: number }
 export interface Delivery { id: string; proposal_id: string; version: number; recipient: string; reference: string; public_token: string; link_active: boolean; status: 'sending' | 'sent' | 'failed' | 'uncertain'; detail: string; provider_id: string | null; pdf_sha256: string | null; updated_at: Date }
@@ -80,21 +80,59 @@ function readIntake(raw: unknown): Intake {
   throw new AppError(422, `Some answers cannot be read: ${Object.entries(fields).map(([k, m]) => `${k}: ${m}`).join(' ')}`, 'bad_input', { fields });
 }
 
-/** Sections written from other material than what is there now. A person compares them once for each new material and text. Nothing is rewritten. */
-function materialChanged(v: Version): Flag[] {
-  const hash = materialHash(v.intake), old = AI_SECTIONS.filter((k) => v.ai.written_from?.[k] && v.ai.written_from[k] !== hash && v.sections[k].trim());
+interface From { material: string; answers: AnswerPrints }
+/** What each section was written from. Drafts from before this was noted are looked up in the version where the section was written. */
+async function writtenFrom(id: string, v: Version, c?: Q): Promise<Partial<Record<AiSectionKey, From>>> {
+  const out: Partial<Record<AiSectionKey, From>> = {}, missing: AiSectionKey[] = [];
+  for (const k of AI_SECTIONS) {
+    const material = v.ai.written_from?.[k], answers = v.ai.answers_from?.[k];
+    if (material && answers) out[k] = { material, answers }; else if (v.sections[k].trim()) missing.push(k);
+  }
+  if (!missing.length) return out;
+  const [all, used] = await Promise.all([
+    q<Pick<Version, 'version' | 'intake' | 'sections' | 'change'>>('select version, intake, sections, change from versions where proposal_id = $1 and version <= $2 order by version', [id, v.version], c),
+    q<{ section: string; body: string; base_version: number }>("select section, body, base_version from suggestions where proposal_id = $1 and status = 'used'", [id], c),
+  ]);
+  for (const k of missing) {
+    let source: Intake | undefined, before = '';
+    for (const x of all) {
+      const suggestion = x.change === `Used a suggestion: ${SECTION_TITLES[k]}` && used.find((s) => s.section === k && s.body === x.sections[k]);
+      if (suggestion) source = all.find((o) => o.version === suggestion.base_version)?.intake ?? x.intake;
+      // Text that a person wrote into an empty section counts from there.
+      else if (x.change.startsWith('AI draft') || (x.change.startsWith('AI rewrite') && x.change.endsWith(`: ${SECTION_TITLES[k]}`)) || (!before.trim() && x.sections[k].trim())) source = x.intake;
+      before = x.sections[k];
+    }
+    if (source) out[k] = { material: v.ai.written_from?.[k] ?? materialHash(source), answers: v.ai.answers_from?.[k] ?? answerPrints(source) };
+  }
+  return out;
+}
+
+/** Sections written from other answers or other material than what is there now. A person compares them once for each change and text. Nothing is rewritten. */
+function sourceChanged(v: Version, from: Partial<Record<AiSectionKey, From>>): Flag[] {
+  const material = materialHash(v.intake), answers = answerPrints(v.intake), what = new Set<string>();
+  const old = AI_SECTIONS.filter((k) => {
+    const f = from[k];
+    if (!f || !v.sections[k].trim()) return false;
+    const fields = [...ANSWERS.filter((a) => f.answers[a] !== answers[a]), ...(f.material !== material ? ['supporting_material'] : [])];
+    fields.forEach((x) => what.add(x));
+    return fields.length > 0;
+  });
   if (!old.length) return [];
-  const text = createHash('sha256').update(old.map((k) => v.sections[k]).join('|')).digest('hex');
-  return [flag('general', 'material_changed', 'confirm', `The supporting material changed after this text was written. Compare it with: ${old.map((k) => SECTION_TITLES[k]).join(', ')}. Is everything still right?`, '', hash + text)];
+  const text = createHash('sha256').update(old.map((k) => v.sections[k]).join('|')).digest('hex'), where = `Compare it with: ${old.map((k) => SECTION_TITLES[k]).join(', ')}. Is everything still right?`;
+  // The message and the id for changed material alone stay as they were, so earlier confirmations still count.
+  if (what.size === 1 && what.has('supporting_material')) return [flag('general', 'material_changed', 'confirm', `The supporting material changed after this text was written. ${where}`, '', material + text)];
+  const now = [...ANSWERS, 'supporting_material'].filter((x) => what.has(x));
+  return [flag('general', 'answers_changed', 'confirm', `These answers changed after this text was written: ${now.map(fieldName).join(', ')}. ${where}`, '', JSON.stringify([answers, material]) + text)];
 }
 
 export interface Review { gaps: Gap[]; flags: (Flag & { confirmed_by: string | null })[]; ready: boolean }
 async function review(id: string, v: Version, c?: Q): Promise<Review> {
+  const from = await writtenFrom(id, v, c);
   const done = await q<{ flag_id: string; name: string }>('select f.flag_id, u.name from confirmations f join users u on u.id = f.confirmed_by where f.proposal_id = $1', [id], c);
   const names = new Map(done.map((d) => [d.flag_id, d.name]));
   const gaps = findGaps(v.intake);
   // Only "confirm" can be confirmed. A "block" must be corrected.
-  const flags = [...materialChanged(v), ...checkProposal(v.intake, v.sections, reviewQuestions(v.ai, v.intake))].map((f) => ({ ...f, confirmed_by: f.severity === 'confirm' ? names.get(f.id) ?? null : null }));
+  const flags = [...sourceChanged(v, from), ...checkProposal(v.intake, v.sections, reviewQuestions(v.ai, v.intake), { about: questionsAbout(v.ai, v.intake), quotes: currentQuotes(v.ai, v.intake) })].map((f) => ({ ...f, confirmed_by: f.severity === 'confirm' ? names.get(f.id) ?? null : null }));
   return { gaps, flags, ready: !gaps.length && flags.every((f) => f.severity === 'confirm' && f.confirmed_by) };
 }
 async function mustBeReady(id: string, v: Version, c: Q) {
@@ -137,7 +175,9 @@ export async function saveEdit(userId: string, id: string, base: number, edit: {
     const intake = readIntake({ ...now.intake, ...edit.intake });
     const sections = { ...now.sections, ...edit.sections };
     // Saving without a change adds nothing and does not cancel an approval.
-    if (contentHash(intake, sections) === now.content_hash) return { version: base, changed: false };
+    // Neither does clearing hidden numbers that an older version of the app had saved.
+    const same = IntakeSchema.safeParse(now.intake);
+    if (contentHash(intake, sections) === contentHash(same.success ? same.data : now.intake, now.sections)) return { version: base, changed: false };
     const what = differences(now, { ...now, intake, sections });
     return { version: await addVersion(c, p, u, intake, sections, now.ai, `Edited: ${what.map(readable).join(', ')}`), changed: true };
   });
@@ -186,13 +226,15 @@ async function keep(userId: string, id: string, base: number, text: Partial<Sect
         questions: whole ? ai.questions : [...new Set([...now.ai.questions, ...ai.questions])],
         material_used: [...now.ai.material_used.filter((m) => !(m.section in text)), ...ai.material_used],
         written_from: { ...now.ai.written_from, ...ai.written_from },
+        answers_from: { ...now.ai.answers_from, ...ai.answers_from },
+        asked_about: whole ? ai.asked_about : { ...now.ai.asked_about, ...ai.asked_about },
       };
       return { saved: 'version', version: await addVersion(c, p, u, now.intake, { ...now.sections, ...text }, notes, change) };
     }
     // Someone edited while the text was being written. Their edit stays, and the new text waits as a suggestion.
     const suggestions: string[] = [];
     for (const [section, body] of Object.entries(text)) {
-      const notes = { ...ai, material_used: ai.material_used.filter((m) => m.section === section), written_from: { [section]: ai.written_from?.[section as keyof WrittenFrom] } };
+      const notes = { ...ai, material_used: ai.material_used.filter((m) => m.section === section), written_from: { [section]: ai.written_from?.[section as AiSectionKey] }, answers_from: { [section]: ai.answers_from?.[section as AiSectionKey] } };
       const [s] = await q<{ id: string }>('insert into suggestions (proposal_id, base_version, section, body, ai, created_by) values ($1, $2, $3, $4, $5, $6) returning id', [id, base, section, body, notes, u.id], c);
       suggestions.push(s.id);
     }
@@ -215,10 +257,12 @@ export async function regenerateSection(userId: string, id: string, base: number
 export async function decideSuggestion(userId: string, id: string, base: number, suggestionId: string, use: boolean): Promise<{ version: number }> {
   return tx(async (c) => {
     const u = await loadUser(userId, c), p = await lock(c, id), now = await mustBeCurrent(c, p, base);
-    const [s] = isId(suggestionId) ? await q<{ section: SectionKey; body: string; ai: AiNotes }>("update suggestions set status = $3 where id = $1 and proposal_id = $2 and status = 'open' returning section, body, ai", [suggestionId, id, use ? 'used' : 'dismissed'], c) : [];
+    const [s] = isId(suggestionId) ? await q<{ section: AiSectionKey; body: string; ai: AiNotes; base_version: number }>("update suggestions set status = $3 where id = $1 and proposal_id = $2 and status = 'open' returning section, body, ai, base_version", [suggestionId, id, use ? 'used' : 'dismissed'], c) : [];
     if (!s) throw new AppError(409, 'This suggestion was already used or dismissed.', 'suggestion_closed');
     if (!use) { await event(c, id, base, u.name, 'suggestion', `Suggestion dismissed: ${SECTION_TITLES[s.section]}`); return { version: base }; }
-    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used], written_from: { ...now.ai.written_from, ...s.ai.written_from } };
+    // A suggestion from before this was noted was written from the answers of the version it started from.
+    const written = (await getVersion(id, s.base_version, c)).intake;
+    const ai: AiNotes = { simulated: s.ai.simulated || now.ai.simulated, questions: [...new Set([...now.ai.questions, ...s.ai.questions])], material_used: [...now.ai.material_used.filter((m) => m.section !== s.section), ...s.ai.material_used], written_from: { ...now.ai.written_from, [s.section]: s.ai.written_from?.[s.section] ?? materialHash(written) }, answers_from: { ...now.ai.answers_from, [s.section]: s.ai.answers_from?.[s.section] ?? answerPrints(written) }, asked_about: { ...now.ai.asked_about, ...s.ai.asked_about } };
     return { version: await addVersion(c, p, u, now.intake, { ...now.sections, [s.section]: s.body }, ai, `Used a suggestion: ${SECTION_TITLES[s.section]}`) };
   });
 }
@@ -295,18 +339,21 @@ const forClient = (ref: string, v: Version): ClientProposal => ({
   sections: v.sections, fee: feeTerm(v.intake), timeline: timelineTerm(v.intake),
 });
 /** `beforeDocument` and `beforeRecord` are only used to test failures of the document and of the log. */
-export interface SendTools { makePdf: (p: ClientProposal) => Promise<Buffer>; send?: Sender; timeoutMs?: number; beforeDocument?: () => void; beforeRecord?: () => void }
+/** `drill` marks a test on purpose. `note` is kept with the result when a real sender was replaced, so nobody looks for an email that never left. */
+export const TEST_NOTE = 'This was a test, and no email left.';
+export interface SendTools { drill?: boolean; note?: string; makePdf: (p: ClientProposal) => Promise<Buffer>; send?: Sender; timeoutMs?: number; beforeDocument?: () => void; beforeRecord?: () => void }
 export interface SendResult { status: 'sent'; reference: string; already: boolean }
 
 /** After 2 minutes without a result, we do not know if the email left. */
 async function markStale(c: Q, proposalId: string) {
-  const stale = await q<{ id: string; version: number }>("update deliveries set status = 'uncertain', detail = 'No result was recorded within 2 minutes.', updated_at = now() where proposal_id = $1 and status = 'sending' and updated_at < now() - interval '2 minutes' returning id, version", [proposalId], c);
+  const stale = await q<{ id: string; version: number }>("update deliveries set status = 'uncertain', detail = concat_ws(' ', nullif(detail, ''), 'No result was recorded within 2 minutes.'), updated_at = now() where proposal_id = $1 and status = 'sending' and updated_at < now() - interval '2 minutes' returning id, version", [proposalId], c);
   for (const d of stale) await event(c, proposalId, d.version, 'system', 'send_uncertain', 'No result was recorded within 2 minutes. Check the Sent folder before trying again.', false);
 }
-const uncertain = (reference: string) => new AppError(409, `We do not know if the email left. Look for reference ${reference} in the Sent folder, then record what you found. Do not send it again before that.`, 'send_uncertain', { reference });
+const isTest = (detail: string) => detail.includes(TEST_NOTE);
+const uncertain = (reference: string, detail = '') => new AppError(409, isTest(detail) ? `${TEST_NOTE} The app now asks as it would for a real email. Answer "It is not there" for reference ${reference}.` : `We do not know if the email left. Look for reference ${reference} in the Sent folder, then record what you found. Do not send it again before that.`, 'send_uncertain', { reference });
 
 type Claim = { done: SendResult } | { problem: AppError } | { d: Delivery; attempt: number; v: Version; ref: string; actor: string };
-async function claim(userId: string, id: string, base: number): Promise<Claim> {
+async function claim(userId: string, id: string, base: number, { drill = false, note = '' }: SendTools): Promise<Claim> {
   return tx(async (c): Promise<Claim> => {
     const u = await loadUser(userId, c), p = await lock(c, id), v = await mustBeCurrent(c, p, base);
     await markStale(c, id);
@@ -314,17 +361,20 @@ async function claim(userId: string, id: string, base: number): Promise<Claim> {
     if (d?.status === 'sent') return { done: { status: 'sent', reference: d.reference, already: true } };
     // Returned, not thrown, so that a change to "uncertain" above is saved.
     if (d?.status === 'sending') return { problem: new AppError(409, 'This proposal is being sent now. Wait a moment.', 'sending', { reference: d.reference }) };
-    if (d?.status === 'uncertain') return { problem: uncertain(d.reference) };
+    if (d?.status === 'uncertain') return { problem: uncertain(d.reference, d.detail) };
     // An older email may still have left. Sending the new version now could give the client two different proposals.
-    const [older] = await q<{ reference: string }>("select reference from deliveries where proposal_id = $1 and version <> $2 and status in ('sending', 'uncertain') order by version limit 1", [id, base], c);
-    if (older) return { problem: new AppError(409, `We do not know yet if an earlier email left. Look for reference ${older.reference} in the Sent folder and record what you found. This version was not sent.`, 'earlier_unresolved', { reference: older.reference }) };
+    const [older] = await q<{ reference: string; detail: string }>("select reference, detail from deliveries where proposal_id = $1 and version <> $2 and status in ('sending', 'uncertain') order by version limit 1", [id, base], c);
+    if (older) return { problem: new AppError(409, isTest(older.detail) ? `${TEST_NOTE} Answer "It is not there" for the earlier reference ${older.reference} first. This version was not sent.` : `We do not know yet if an earlier email left. Look for reference ${older.reference} in the Sent folder and record what you found. This version was not sent.`, 'earlier_unresolved', { reference: older.reference }) };
     const approval = await mustBeApproved(c, p, v);
+    // Approved before this was checked. The mark must never reach the client.
+    if (leftOut(v.intake, v.sections).length) return { problem: new AppError(422, 'A private detail was removed from this proposal, and the mark "[left out]" is still in the text. It was not sent.', 'left_out') };
+    if (!drill && process.env.EMAIL_MODE === 'gmail' && isMadeUp(v.intake.client_email)) return { problem: new AppError(422, "This is a made-up address. Change the client's email first.", 'made_up_address') };
     await countToday(c, 'send_started', 'DAILY_EMAIL_LIMIT', 20, 'emails');
-    if (d) [d] = await q<Delivery>(`update deliveries set status = 'sending', detail = '', link_active = true, updated_at = now() where id = $1 returning ${DELIVERY}`, [d.id], c);
-    else [d] = await q<Delivery>(`insert into deliveries (proposal_id, version, approval_id, recipient, reference, public_token, link_active, status) values ($1, $2, $3, $4, $5, $6, true, 'sending') returning ${DELIVERY}`,
-      [id, base, approval, v.intake.client_email, `${p.ref}-V${base}`, randomBytes(24).toString('base64url')], c);
+    if (d) [d] = await q<Delivery>(`update deliveries set status = 'sending', detail = $2, link_active = true, updated_at = now() where id = $1 returning ${DELIVERY}`, [d.id, note], c);
+    else [d] = await q<Delivery>(`insert into deliveries (proposal_id, version, approval_id, recipient, reference, public_token, link_active, status, detail) values ($1, $2, $3, $4, $5, $6, true, 'sending', $7) returning ${DELIVERY}`,
+      [id, base, approval, v.intake.client_email, `${p.ref}-V${base}`, randomBytes(24).toString('base64url'), note], c);
     const [{ attempt }] = await q<{ attempt: number }>('insert into delivery_attempts (delivery_id, attempt) select $1, coalesce(max(attempt), 0) + 1 from delivery_attempts where delivery_id = $1 returning attempt', [d.id], c);
-    await event(c, id, base, u.name, 'send_started', `Sending to ${d.recipient}, reference ${d.reference}, attempt ${attempt}`);
+    await event(c, id, base, u.name, 'send_started', `${note && 'Test, nothing is really sent. '}Sending to ${d.recipient}, reference ${d.reference}, attempt ${attempt}`);
     return { d, attempt, v, ref: p.ref, actor: u.name };
   });
 }
@@ -345,7 +395,7 @@ async function record(d: Delivery, attempt: number, actor: string, status: 'sent
 
 export async function sendProposal(userId: string, id: string, base: number, tools: SendTools): Promise<SendResult> {
   const send = tools.send ?? currentSender();
-  const got = await claim(userId, id, base);
+  const got = await claim(userId, id, base, tools), note = tools.note ?? '';
   if ('done' in got) return got.done;
   if ('problem' in got) throw got.problem;
   const { d, attempt, v, ref, actor } = got;
@@ -375,14 +425,14 @@ export async function sendProposal(userId: string, id: string, base: number, too
     sentId = r.id;
   } catch (e) {
     const refused = e instanceof SendRefused;
-    await record(d, attempt, actor, refused ? 'failed' : 'uncertain', (e as Error).message).catch(() => {});
+    await record(d, attempt, actor, refused ? 'failed' : 'uncertain', [note, (e as Error).message].filter(Boolean).join(' ')).catch(() => {});
     if (refused) throw new AppError(502, `The email was refused and not sent: ${(e as Error).message}. You can try again.`, 'send_failed', { reference: d.reference });
-    throw uncertain(d.reference);
+    throw uncertain(d.reference, note);
   } finally { clearTimeout(timer); }
 
   try { tools.beforeRecord?.(); await record(d, attempt, actor, 'sent', '', sentId); } catch (e) {
     console.error(JSON.stringify({ at: 'record_sent', reference: d.reference, message: (e as Error).message }));
-    throw new AppError(500, `The email went out, but this could not be saved. Do not send it again. Reference ${d.reference}.`, 'sent_not_logged', { reference: d.reference });
+    throw new AppError(500, note ? `${TEST_NOTE} In a real case the result could not be saved at this point. Reference ${d.reference}.` : `The email went out, but this could not be saved. Do not send it again. Reference ${d.reference}.`, 'sent_not_logged', { reference: d.reference });
   }
   return { status: 'sent', reference: d.reference, already: false };
 }
