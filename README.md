@@ -2,7 +2,7 @@
 
 Turns the notes from a discovery call into a client proposal that is checked, approved by a second person and emailed.
 
-**Status: in progress.** The app can write with Claude and send with Gmail. Both are off by default, so without any settings it runs in simulated mode. [Settings](#settings) says how to switch them on. Real writing with Claude was first used on 30 December 2026. The automatic tests use stand-ins for both services.
+**Status: complete for Week 3.** Live app: https://koya-proposal-app-drab.vercel.app. The app can write with Claude and send with Gmail. Both are off by default, so without any settings it runs in simulated mode. [Settings](#settings) says how to switch them on. Real writing with Claude was first used on 30 December 2026. The automatic tests use stand-ins for both services.
 
 ## How it works
 
